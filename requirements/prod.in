@@ -8,5 +8,5 @@ psycopg[binary]>=3.3,<4
 prometheus-client>=0.26,<1
 pydantic>=2.14,<3
 pydantic-settings>=2.16,<3
-httpx>=0.28,<1
+httpx>=0.29.0,<1
 structlog>=26,<27
