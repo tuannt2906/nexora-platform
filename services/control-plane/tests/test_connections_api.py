@@ -21,8 +21,12 @@ def test_connection_lifecycle_and_audit(client: TestClient) -> None:
     assert client.get("/api/v1/connections/trino-main").status_code == 404
     assert client.delete("/api/v1/connections/trino-main").status_code == 404
 
-    actions = [e["action"] for e in client.get("/api/v1/audit-events").json()]
+    events = client.get("/api/v1/audit-events", params={"limit": 500}).json()
+    actions = [e["action"] for e in events if e["action"].startswith("connection.")]
     assert sorted(actions) == ["connection.created", "connection.deleted"]
+    assert {e["actor"] for e in events if e["action"].startswith("connection.")} == {
+        "token:bootstrap"
+    }
 
 
 def test_duplicate_name_conflicts(client: TestClient) -> None:
@@ -103,3 +107,71 @@ def test_credentials_in_endpoint_are_rejected(client: TestClient) -> None:
     response = client.post("/api/v1/connections", json=body)
     assert response.status_code == 422
     assert "hunter2" not in response.text
+
+
+def test_update_connection_changes_only_what_is_sent(client: TestClient) -> None:
+    client.post(
+        "/api/v1/connections",
+        json={**TRINO_BODY, "secret_ref": "k8s://ns/old", "options": {"a": "1"}},
+    )
+    changed = client.patch(
+        "/api/v1/connections/trino-main",
+        json={"endpoint": "https://trino.internal:8443", "options": {"probe_path": "/v1/info"}},
+    )
+    assert changed.status_code == 200
+    body = changed.json()
+    assert body["endpoint"] == "https://trino.internal:8443"
+    assert body["options"] == {"probe_path": "/v1/info"}
+    assert body["secret_ref"] == "k8s://ns/old"  # untouched
+    assert body["updated_at"] is not None
+    assert body["kind"] == "trino"
+
+    cleared = client.patch("/api/v1/connections/trino-main", json={"clear_secret_ref": True})
+    assert cleared.json()["secret_ref"] is None
+    reset = client.patch("/api/v1/connections/trino-main", json={"secret_ref": "vault://new"})
+    assert reset.json()["secret_ref"] == "vault://new"
+
+
+def test_update_connection_is_audited_by_field_name_only(client: TestClient) -> None:
+    client.post("/api/v1/connections", json=TRINO_BODY)
+    client.patch("/api/v1/connections/trino-main", json={"endpoint": "http://secret-host:9"})
+    client.patch(
+        "/api/v1/connections/trino-main", json={"endpoint": "http://secret-host:9"}
+    )  # no-op
+    events = client.get("/api/v1/audit-events", params={"action": "connection.updated"}).json()
+    assert len(events) == 1  # the no-op wrote nothing
+    assert events[0]["detail"] == {"fields": ["endpoint"]}
+    assert "secret-host" not in str(events)
+
+
+def test_update_connection_validation(client: TestClient) -> None:
+    client.post("/api/v1/connections", json=TRINO_BODY)
+    for body in (
+        {"endpoint": "http://169.254.169.254/"},
+        {"endpoint": "http://user:pw@host:1"},
+        {"options": {"probe_path": "@evil/x"}},
+        {"kind": "flink"},  # immutable
+        {"name": "other"},  # immutable
+    ):
+        assert client.patch("/api/v1/connections/trino-main", json=body).status_code == 422, body
+    assert (
+        client.patch("/api/v1/connections/ghost", json={"endpoint": "http://x:1"}).status_code
+        == 404
+    )
+
+
+def test_connection_whose_adapter_is_unavailable_reports_unknown(
+    client: TestClient, container: object
+) -> None:
+    from nexora_control_plane.container import Container
+
+    assert isinstance(container, Container)
+    from nexora_core.engines import ConnectionSpec, EngineKind
+
+    container.repository.create_connection(
+        ConnectionSpec(kind=EngineKind.FLINK, name="flink-a", endpoint="http://flink:8081"),
+        actor="test",
+    )  # the test registry only knows Trino
+    health = client.get("/api/v1/connections/flink-a/health").json()
+    assert health["health"]["state"] == "unknown"
+    assert health["maturity"] == "planned"
