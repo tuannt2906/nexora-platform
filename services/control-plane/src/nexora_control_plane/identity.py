@@ -238,6 +238,20 @@ class IdentityRepository:
             session.flush()
             return row
 
+    def unlock_user(self, username: str, *, actor: str) -> UserRow:
+        """Clear a lockout (failed-login counter and lock) without touching the password."""
+        with self._sessions() as session, session.begin():
+            row = session.scalars(
+                select(UserRow).where(UserRow.username == _normalise_username(username))
+            ).first()
+            if row is None:
+                raise NotFoundError(f"user '{username}' not found")
+            row.failed_logins = 0
+            row.locked_until = None
+            Repository.audit_in(session, actor, "user.unlocked", row.username, {})
+            session.flush()
+            return row
+
     def change_own_password(
         self, principal: Principal, current_password: str, new_password: str
     ) -> None:
