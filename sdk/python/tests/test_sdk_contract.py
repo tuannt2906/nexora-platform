@@ -8,11 +8,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from pydantic import SecretStr
+from cp_support import ADMIN_PASSWORD, ADMIN_USER, TOKEN, build_app
 
-from nexora_control_plane.app import create_app
-from nexora_control_plane.db import Base
-from nexora_control_plane.settings import Settings
 from nexora_core.engines import AdapterRegistry, ConnectionSpec
 from nexora_modules.adapters.probes import TrinoAdapter
 from nexora_sdk import NexoraApiError, NexoraClient
@@ -20,7 +17,6 @@ from nexora_sdk.client import OPERATIONS
 
 pytestmark = pytest.mark.contract
 
-TOKEN = "s" * 32
 SNAPSHOT = Path(__file__).resolve().parents[3] / "contracts" / "openapi" / "control-plane.v1.json"
 
 
@@ -29,21 +25,14 @@ async def transport() -> AsyncIterator[httpx.ASGITransport]:
     registry = AdapterRegistry()
 
     def factory(spec: ConnectionSpec) -> TrinoAdapter:
-        transport = httpx.MockTransport(lambda _r: httpx.Response(200, json={"starting": False}))
-        return TrinoAdapter(spec, client=httpx.AsyncClient(transport=transport))
+        mock = httpx.MockTransport(lambda _r: httpx.Response(200, json={"starting": False}))
+        return TrinoAdapter(spec, client=httpx.AsyncClient(transport=mock))
 
     registry.register(TrinoAdapter.descriptor, factory)
-    settings = Settings(
-        database_url=SecretStr("sqlite+pysqlite:///:memory:"),
-        api_token=SecretStr(TOKEN),
-        environment="test",
-        log_json=False,
-        log_level="WARNING",
-    )
-    app = create_app(settings, registry=registry)
-    Base.metadata.create_all(app.state.container.db_engine)
-    yield httpx.ASGITransport(app=app)
-    app.state.container.dispose()
+    app = build_app(registry, worker_enabled=True, worker_poll_seconds=0.1)
+    # ASGITransport does not run the lifespan: enter it so the bootstrap admin and the worker exist
+    async with app.router.lifespan_context(app):
+        yield httpx.ASGITransport(app=app)
 
 
 @pytest.fixture
@@ -53,34 +42,130 @@ async def sdk(transport: httpx.ASGITransport) -> AsyncIterator[NexoraClient]:
     await client.aclose()
 
 
-async def test_sdk_exercises_every_declared_operation(sdk: NexoraClient) -> None:
-    info = await sdk.platform()
-    assert info.environment == "test"
+async def test_sdk_exercises_connections_catalog_and_audit(sdk: NexoraClient) -> None:
+    assert (await sdk.platform()).environment == "test"
     assert len(await sdk.modules()) == 12
-    adapters = await sdk.adapters()
-    assert [(a.kind, a.maturity) for a in adapters] == [("trino", "probe")]
+    assert [(a.kind, a.maturity) for a in await sdk.adapters()] == [("trino", "probe")]
+
     created = await sdk.create_connection(kind="trino", name="t1", endpoint="http://trino:8080")
-    assert created.name == "t1"
+    assert created.created_by == "token:bootstrap"
+    updated = await sdk.update_connection("t1", endpoint="http://trino:9090")
+    assert updated.endpoint == "http://trino:9090"
+    assert updated.updated_at is not None
     assert [c.name for c in await sdk.list_connections()] == ["t1"]
     assert (await sdk.get_connection("t1")).kind == "trino"
     assert (await sdk.connection_health("t1")).health.state == "healthy"
     assert [h.name for h in await sdk.all_connection_health()] == ["t1"]
-    assert [e.action for e in await sdk.audit_events(limit=5)] == ["connection.created"]
+
+    asset = await sdk.create_asset(
+        name="sales.orders", kind="table", connection="t1", tags=["gold"], owner="sales"
+    )
+    assert asset.tags == ["gold"]
+    assert [a.name for a in await sdk.list_assets(tag="gold")] == ["sales.orders"]
+    assert (await sdk.get_asset("sales.orders")).connection == "t1"
+    assert (await sdk.update_asset("sales.orders", description="orders")).description == "orders"
+    await sdk.delete_asset("sales.orders")
+
+    events = await sdk.audit_events(limit=50, action="connection.created")
+    assert [e.target for e in events] == ["t1"]
     await sdk.delete_connection("t1")
     assert await sdk.list_connections() == []
 
 
-async def test_sdk_surfaces_error_envelope(
-    sdk: NexoraClient, transport: httpx.ASGITransport
-) -> None:
+async def test_sdk_runs_a_job_to_completion(sdk: NexoraClient) -> None:
+    await sdk.create_connection(kind="trino", name="t2", endpoint="http://trino:8080")
+    assert {t.name for t in await sdk.job_types()} >= {"connection.health_check"}
+    job = await sdk.submit_job("connection.health_check", {"connection": "t2"}, timeout_seconds=30)
+    assert job.status == "queued"
+    done = await sdk.wait_for_job(job.id, max_wait_seconds=15, poll_interval=0.1)
+    assert done.status == "succeeded"
+    assert done.result is not None
+    assert done.result["state"] == "healthy"
+    assert [j.id for j in await sdk.list_jobs(status="succeeded")] == [job.id]
+
+    queued = await sdk.submit_job("connections.health_sweep")
+    cancelled = await sdk.cancel_job(queued.id)
+    assert cancelled.status in {"cancelled", "running", "succeeded"}  # the worker may be faster
+
+
+async def test_sdk_retry_of_a_failed_job(sdk: NexoraClient) -> None:
+    await sdk.create_connection(kind="trino", name="t3", endpoint="http://trino:8080")
+    job = await sdk.submit_job("connection.health_check", {"connection": "t3"})
+    await sdk.delete_connection("t3")  # the job will now fail: its connection is gone
+    done = await sdk.wait_for_job(job.id, max_wait_seconds=15, poll_interval=0.1)
+    assert done.status == "failed"
+    retried = await sdk.retry_job(job.id)
+    assert retried.retry_of == job.id
+
+
+async def test_wait_for_job_times_out(sdk: NexoraClient) -> None:
+    transport = httpx.MockTransport(
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "id": "j1",
+                "type": "x",
+                "status": "running",
+                "payload": {},
+                "result": None,
+                "error": None,
+                "requested_by": "t",
+                "created_at": "2026-01-01T00:00:00Z",
+                "started_at": None,
+                "finished_at": None,
+                "attempts": 1,
+                "max_attempts": 1,
+                "timeout_seconds": 5,
+                "cancel_requested": False,
+                "retry_of": None,
+            },
+        )
+    )
+    async with NexoraClient("http://x", TOKEN, transport=transport) as client:
+        with pytest.raises(TimeoutError):
+            await client.wait_for_job("j1", max_wait_seconds=0.2, poll_interval=0.05)
+
+
+async def test_sdk_login_logout_and_token_management(transport: httpx.ASGITransport) -> None:
+    async with NexoraClient("http://testserver", transport=transport) as client:
+        with pytest.raises(NexoraApiError) as unauthenticated:
+            await client.me()
+        assert unauthenticated.value.status == 401
+
+        session = await client.login(ADMIN_USER, ADMIN_PASSWORD)
+        assert session.user.role == "admin"
+        me = await client.me()
+        assert (me.subject, me.kind) == ("user:admin", "session")
+
+        created = await client.create_token(name="sdk-bot", role="viewer", expires_in_days=7)
+        assert created.token.startswith("nxt_")
+        assert {t.name for t in await client.list_tokens()} == {"bootstrap", "sdk-bot"}
+        async with NexoraClient("http://testserver", created.token, transport=transport) as bot:
+            assert (await bot.me()).role == "viewer"
+            with pytest.raises(NexoraApiError) as forbidden:
+                await bot.create_connection(kind="trino", name="x", endpoint="http://x:1")
+            assert (forbidden.value.status, forbidden.value.code) == (403, "forbidden")
+        await client.revoke_token(created.id)
+        async with NexoraClient("http://testserver", created.token, transport=transport) as bot:
+            with pytest.raises(NexoraApiError):
+                await bot.me()
+
+        await client.logout()
+        with pytest.raises(NexoraApiError):
+            await client.me()
+
+
+async def test_sdk_login_failure(transport: httpx.ASGITransport) -> None:
+    async with NexoraClient("http://testserver", transport=transport) as client:
+        with pytest.raises(NexoraApiError) as err:
+            await client.login(ADMIN_USER, "wrong-password-long")
+        assert (err.value.status, err.value.code) == (401, "unauthorized")
+
+
+async def test_sdk_surfaces_error_envelope(sdk: NexoraClient) -> None:
     with pytest.raises(NexoraApiError) as err:
         await sdk.get_connection("missing")
     assert (err.value.status, err.value.code) == (404, "not_found")
-
-    async with NexoraClient("http://testserver", "wrong", transport=transport) as bad:
-        with pytest.raises(NexoraApiError) as unauthorized:
-            await bad.platform()
-    assert unauthorized.value.status == 401
 
 
 async def test_non_json_errors_are_wrapped() -> None:
