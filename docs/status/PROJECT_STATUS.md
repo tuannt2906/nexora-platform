@@ -1,23 +1,26 @@
 # Project status
 
-_Milestone M0 (foundation), published at <https://github.com/tuannt2906/nexora-platform>. Last updated: 2026-11-28. Evidence for every "done" below is in
+_Milestones M0 (foundation), M0.5 (GitHub/CI) and M1 (identity, RBAC, catalog, jobs, operations) — published at
+<https://github.com/tuannt2906/nexora-platform>. Last updated: 2026-12-05. Evidence for every "done" below is in
 [TEST_EVIDENCE.md](TEST_EVIDENCE.md); anything not listed there as executed is not claimed._
 
 ## Summary
 
 | Area | State | Notes |
 |---|---|---|
-| Repository, conventions, ADRs | **done** | 10 ADRs (8 accepted, 2 proposed), conventions, CONTRIBUTING, SECURITY |
-| Control Plane API | **done (M0 scope)** | health/readiness/metrics, platform info, module + adapter catalog, connection registry, live health probes, audit log |
-| Persistence and migrations | **done (M0 scope)** | PostgreSQL via SQLAlchemy/Alembic; models↔migration drift test; tested on SQLite locally, PostgreSQL only in CI |
+| Repository, conventions, ADRs | **done** | 11 ADRs, conventions, CONTRIBUTING, SECURITY |
+| Identity and RBAC | **done** | users (scrypt), session + service tokens (hashed, one-time display), lockout, last-admin protection, 4 roles enforced through the governance `PolicyDecisionPoint` (default deny, denials audited), break-glass CLI. **No OIDC SSO yet** |
+| Control Plane API | **done (M1 scope)** | auth, users, tokens, connections (incl. update + probes), asset catalog, jobs, audit log (filters + pagination), health/readiness/metrics |
+| Job lifecycle | **done** | PostgreSQL queue, embedded worker, heartbeats, timeouts, attempts, cancel, retry, stale-job reaper; **only built-in job types** (connection health check/sweep) — no engine-driving jobs |
+| Persistence and migrations | **done** | expand-only migrations 0001→0002 tested on SQLite and real PostgreSQL (upgrade keeps data, downgrade works, models↔migrations drift test) |
+| Web console | **done** | login, role-aware navigation, overview, modules, adapters, connections (edit/delete/check job), catalog, jobs, audit, users, tokens, password change — tested against an in-memory API fake, never against a browser |
+| Python SDK | **done** | login, tokens, catalog, jobs (`wait_for_job`), connections; every call checked against the OpenAPI snapshot |
 | Domain modules (12) | **contracts only** | ports + in-memory fakes + contract tests; no module is backed by a real engine |
 | Engine adapters (10) | **probe only** | health probes verified against mocked protocols; none verified against a live engine |
-| Python SDK | **done (M0 scope)** | typed async client, contract-tested against the real app and the OpenAPI snapshot |
-| Web UI | **done (M0 scope)** | overview, modules, adapters, connections, audit; token screen |
-| Quality gates | **done** | `lint`, `typecheck`, `test`, `test-unit`, `test-contract`, `validate`, `build`, `security-check` execute real tools |
-| CI/CD workflows | **PR workflows green on GitHub** | backend, frontend, integration (real PostgreSQL), validate (real Helm), security + CodeQL, images (build, Trivy, SBOM), end-to-end compose smoke. `release.yml` and `deploy.yml` have **not run yet** |
-| Deployment assets | **validated in CI, not on a server** | compose stack runs end-to-end in CI; kustomize and Helm render; images build and pass Trivy. No real server or cluster has been used |
-| Authentication | **minimal** | one shared bearer token; OIDC/RBAC planned (ADR-0006) |
+| Quality gates | **done** | `lint`, `typecheck`, `test`, `test-unit`, `test-contract`, `validate`, `build`, `security-check`; the runner re-execs under the project venv |
+| CI | **green on GitHub** | backend, frontend, PostgreSQL integration (real concurrency test), validate (real Helm), security + CodeQL, images (build, Trivy, SBOM), end-to-end stack smoke **with backup/restore and upgrade/rollback drills** |
+| Deployment assets | **validated in CI, not on a server** | Compose, Kubernetes (kustomize), Helm; backup, restore and upgrade scripts with automatic rollback. No real server or cluster has been used |
+| `release.yml`, `deploy.yml` | **never executed** | need a version tag / a server |
 
 ## Domain module maturity
 
@@ -36,40 +39,40 @@ _Milestone M0 (foundation), published at <https://github.com/tuannt2906/nexora-p
 | `observability` | contract | 2 | 0 | 1 | prometheus |
 | `ai` | contract | 2 | 0 | 1 | — |
 
-\* `quality` is functional because its rule evaluator (not_null, unique, range, regex, accepted_values) is
-real, fully unit-tested logic that needs no external engine. It is not yet wired to any dataset source.
-Every module has one `planned` criterion: verification against the real engine in CI.
+\* `quality` is functional because its rule evaluator is real, fully unit-tested logic that needs no external
+engine. It is not yet wired to any dataset source. Every module has one `planned` criterion: verification
+against the real engine in CI. The control plane's RBAC and PostgreSQL audit log implement the governance
+**ports** in-process; that is why GOV-3 (external policy engine) stays `planned`.
 
 Source of truth: each module's `module.toml`, served live by `GET /api/v1/modules`.
 
 ## Engine adapter maturity
 
 All ten adapters (Kafka, Kafka Connect, Flink, Spark, Iceberg REST catalog, S3 object store, Trino, Airflow,
-OpenLineage backend, Prometheus) are **`probe`**. Kafka is the weakest: TCP reachability only. The probe
-paths and response shapes come from upstream documentation as known to the author and have **not** been
-confirmed against live engines. See [`contracts/adapters/`](../../contracts/adapters).
+OpenLineage backend, Prometheus) are **`probe`**. Kafka is the weakest: TCP reachability only. Probe paths and
+response shapes come from upstream documentation and have **not** been confirmed against live engines.
 
 ## What does NOT exist yet (do not assume it works)
 
 - Any data movement or transformation: ingestion, CDC pipelines, Flink/Spark jobs, Iceberg tables, Trino queries.
-- Orchestration of real workflows, real lineage emission, scheduled quality runs, governance enforcement.
+- Engine-driving job types, scheduled jobs, real lineage emission, scheduled quality runs.
 - Observability stack (dashboards, alert rules) and AI extensions beyond port definitions.
-- OIDC/RBAC, multi-tenancy, rate limiting.
-- A deployed environment: no server, registry or CI run exists yet.
+- OIDC single sign-on, edge rate limiting (put it on `/api/v1/auth/login` in the reverse proxy), multi-tenancy.
+- A deployment on a real server or cluster; restore drills on production-like data; HA PostgreSQL.
 
 ## Risks and caveats
 
-1. **Image CVE drift.** Trivy fails the build on fixable HIGH/CRITICAL findings. New CVEs appear without code
-   changes, so images must be rebuilt regularly (weekly `security.yml` schedule, Dependabot, release workflow).
-   The web image uses Alpine's nginx package because the upstream nginx-unprivileged image lagged behind.
-2. **Image digests** are resolved at release time, not committed; base images use exact tags.
+1. **Image CVE drift.** Trivy fails the build on fixable HIGH/CRITICAL findings; new CVEs appear without code
+   changes, so images must be rebuilt regularly (weekly `security.yml`, Dependabot, release workflow).
+2. **Backups contain credential hashes** (password and token hashes): protect dumps like secrets, copy them off
+   the server, rehearse restores.
 3. **`release.yml` and `deploy.yml` are untested.** The first tag will exercise them; expect small fixes.
 4. **GHCR packages are private by default**; after the first release set them to Public (or use a read token).
-5. **TypeScript 5.9** instead of 7.x until `typescript-eslint` and `openapi-typescript` support newer majors.
-6. **GitHub actions** are pinned to SHAs resolved with `git ls-remote` on 2026-11-26; Dependabot maintains them.
-7. **Single maintainer**: `CODEOWNERS` lists one owner and branch protection does not require reviews.
+5. **At-least-once jobs:** a job may run again after a worker crash, so job types must be idempotent (ADR-0011).
+6. **Single maintainer**: `CODEOWNERS` lists one owner and branch protection does not require reviews.
+7. **Catalog tag filter** runs in Python (portable JSON); fine for thousands of assets, to be revisited beyond that.
 
 ## Next
 
-M0.5 (push, green PR workflows, repository protection) is done. Next: first release tag, first server
-deployment (M2) and identity/access (M1), following [roadmap.md](../roadmap.md).
+First release tag (needs the owner's decision), first server deployment (M2: TLS, scheduled backups, a real
+restore drill), then live-engine integration (M3). See [roadmap.md](../roadmap.md).
