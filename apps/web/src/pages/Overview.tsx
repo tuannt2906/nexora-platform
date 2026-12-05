@@ -1,5 +1,18 @@
-import { useAdapters, useConnectionsHealth, useModules, usePlatform } from '../api/hooks';
-import type { ConnectionHealth, HealthState } from '../api/types';
+import { Link } from 'react-router-dom';
+import { useAuth } from '../api/auth';
+import {
+  useAdapters,
+  useConnectionsHealth,
+  useJobCount,
+  useModules,
+  usePlatform,
+} from '../api/hooks';
+import {
+  JOB_STATUSES,
+  type ConnectionHealth,
+  type HealthState,
+  type JobStatus,
+} from '../api/types';
 import { MaturityBadge } from '../components/Badges';
 import { QueryState } from '../components/QueryState';
 
@@ -25,11 +38,23 @@ function HealthSummary({ items }: { items: ConnectionHealth[] }) {
   );
 }
 
+function JobCount({ status }: { status: JobStatus }) {
+  const count = useJobCount(status);
+  return (
+    <li>
+      <span className="stat">{count.data ?? '–'}</span>{' '}
+      <Link to={`/jobs?status=${status}`}>{status}</Link>
+    </li>
+  );
+}
+
 export function Overview() {
+  const { can } = useAuth();
+  const canProbe = can('connections:probe');
   const platform = usePlatform();
   const modules = useModules();
   const adapters = useAdapters();
-  const health = useConnectionsHealth();
+  const health = useConnectionsHealth(canProbe);
 
   return (
     <>
@@ -103,8 +128,25 @@ export function Overview() {
 
         <section aria-labelledby="ov-health" className="card">
           <h2 id="ov-health">Connection health</h2>
-          <QueryState query={health}>{(items) => <HealthSummary items={items} />}</QueryState>
+          {canProbe ? (
+            <QueryState query={health}>{(items) => <HealthSummary items={items} />}</QueryState>
+          ) : (
+            <p className="muted">
+              Live health checks are available to operators and administrators.
+            </p>
+          )}
         </section>
+
+        {can('jobs:read') ? (
+          <section aria-labelledby="ov-jobs" className="card">
+            <h2 id="ov-jobs">Jobs</h2>
+            <ul className="stat-row">
+              {JOB_STATUSES.map((status) => (
+                <JobCount key={status} status={status} />
+              ))}
+            </ul>
+          </section>
+        ) : null}
       </div>
     </>
   );

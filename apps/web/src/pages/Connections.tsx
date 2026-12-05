@@ -1,14 +1,34 @@
 import { useState, type SubmitEvent } from 'react';
+import { Link } from 'react-router-dom';
+import { useAuth } from '../api/auth';
 import {
-  useConnections,
+  useAllConnections,
   useConnectionsHealth,
   useCreateConnection,
   useDeleteConnection,
+  useSubmitJob,
+  useUpdateConnection,
 } from '../api/hooks';
-import { ENGINE_KINDS, type ConnectionCreate, type EngineKind } from '../api/types';
+import {
+  ENGINE_KINDS,
+  type ConnectionCreate,
+  type ConnectionOut,
+  type ConnectionPatch,
+  type EngineKind,
+} from '../api/types';
 import { HealthBadge, MaturityBadge } from '../components/Badges';
-import { QueryState, errorMessage } from '../components/QueryState';
+import { ConfirmButton } from '../components/ConfirmButton';
+import { QueryState } from '../components/QueryState';
+import { errorMessage } from '../components/errors';
 import { validateConnection, type FormErrors } from './validation';
+
+function FieldError({ id, message }: { id: string; message: string | undefined }) {
+  return message ? (
+    <p id={id} className="field-error">
+      {message}
+    </p>
+  ) : null;
+}
 
 function CreateForm() {
   const create = useCreateConnection();
@@ -63,11 +83,7 @@ function CreateForm() {
           setName(e.target.value);
         }}
       />
-      {errors.name ? (
-        <p id="name-err" className="field-error">
-          {errors.name}
-        </p>
-      ) : null}
+      <FieldError id="name-err" message={errors.name} />
 
       <label htmlFor="endpoint">Endpoint</label>
       <input
@@ -80,11 +96,7 @@ function CreateForm() {
           setEndpoint(e.target.value);
         }}
       />
-      {errors.endpoint ? (
-        <p id="endpoint-err" className="field-error">
-          {errors.endpoint}
-        </p>
-      ) : null}
+      <FieldError id="endpoint-err" message={errors.endpoint} />
 
       <label htmlFor="secret_ref">Secret reference (optional)</label>
       <input
@@ -118,61 +130,136 @@ function CreateForm() {
   );
 }
 
-function DeleteButton({ name }: { name: string }) {
-  const del = useDeleteConnection();
-  const [confirming, setConfirming] = useState(false);
-  if (!confirming) {
-    return (
-      <button
-        type="button"
-        onClick={() => {
-          setConfirming(true);
-        }}
-        aria-label={`Delete ${name}`}
-      >
-        Delete
-      </button>
-    );
+function EditForm({ connection, onDone }: { connection: ConnectionOut; onDone: () => void }) {
+  const update = useUpdateConnection();
+  const [endpoint, setEndpoint] = useState(connection.endpoint);
+  const [secretRef, setSecretRef] = useState(connection.secret_ref ?? '');
+  const [errors, setErrors] = useState<FormErrors>({});
+  const name = connection.name;
+
+  function submit(event: SubmitEvent) {
+    event.preventDefault();
+    const found = validateConnection({ name, endpoint, secretRef });
+    setErrors(found);
+    if (Object.keys(found).length > 0) return;
+    const body: ConnectionPatch = {};
+    if (endpoint.trim() !== connection.endpoint) body.endpoint = endpoint.trim();
+    if (secretRef.trim() === '') {
+      if (connection.secret_ref !== null) body.clear_secret_ref = true;
+    } else if (secretRef.trim() !== connection.secret_ref) {
+      body.secret_ref = secretRef.trim();
+    }
+    if (Object.keys(body).length === 0) {
+      onDone();
+      return;
+    }
+    update.mutate({ name, body }, { onSuccess: onDone });
   }
+
   return (
-    <span className="confirm">
+    <form onSubmit={submit} className="form inline-edit" aria-label={`Edit ${name}`} noValidate>
+      <label htmlFor={`edit-endpoint-${name}`}>Endpoint</label>
+      <input
+        id={`edit-endpoint-${name}`}
+        value={endpoint}
+        aria-invalid={errors.endpoint ? true : undefined}
+        aria-describedby={errors.endpoint ? `edit-endpoint-err-${name}` : undefined}
+        onChange={(e) => {
+          setEndpoint(e.target.value);
+        }}
+      />
+      <FieldError id={`edit-endpoint-err-${name}`} message={errors.endpoint} />
+      <label htmlFor={`edit-secret-${name}`}>Secret reference (empty clears it)</label>
+      <input
+        id={`edit-secret-${name}`}
+        value={secretRef}
+        onChange={(e) => {
+          setSecretRef(e.target.value);
+        }}
+      />
+      {update.isError ? (
+        <p role="alert" className="alert alert-error">
+          {errorMessage(update.error)}
+        </p>
+      ) : null}
+      <span className="actions">
+        <button type="submit" className="primary" disabled={update.isPending}>
+          {update.isPending ? 'Saving…' : 'Save'}
+        </button>
+        <button type="button" onClick={onDone}>
+          Cancel
+        </button>
+      </span>
+    </form>
+  );
+}
+
+function CheckJobButton({ name }: { name: string }) {
+  const submit = useSubmitJob();
+  return (
+    <>
       <button
         type="button"
-        className="danger"
-        disabled={del.isPending}
+        disabled={submit.isPending}
+        aria-label={`Run health check job for ${name}`}
         onClick={() => {
+          submit.mutate({ type: 'connection.health_check', payload: { connection: name } });
+        }}
+      >
+        Check job
+      </button>
+      {submit.isSuccess ? (
+        <Link to={`/jobs/${submit.data.id}`} className="small">
+          job {submit.data.id.slice(0, 8)}
+        </Link>
+      ) : null}
+      {submit.isError ? (
+        <span role="alert" className="field-error">
+          {errorMessage(submit.error)}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+function DeleteAction({ name }: { name: string }) {
+  const del = useDeleteConnection();
+  return (
+    <>
+      <ConfirmButton
+        label="Delete"
+        subject={name}
+        disabled={del.isPending}
+        onConfirm={() => {
           del.mutate(name);
         }}
-        aria-label={`Confirm delete ${name}`}
-      >
-        Confirm
-      </button>
-      <button
-        type="button"
-        onClick={() => {
-          setConfirming(false);
-        }}
-      >
-        Cancel
-      </button>
-      {del.isError ? <span role="alert">{errorMessage(del.error)}</span> : null}
-    </span>
+      />
+      {del.isError ? (
+        <span role="alert" className="field-error">
+          {errorMessage(del.error)}
+        </span>
+      ) : null}
+    </>
   );
 }
 
 export function Connections() {
-  const connections = useConnections();
-  const health = useConnectionsHealth();
+  const { can } = useAuth();
+  const canWrite = can('connections:write');
+  const canProbe = can('connections:probe');
+  const connections = useAllConnections();
+  const health = useConnectionsHealth(canProbe);
   const healthByName = new Map((health.data ?? []).map((h) => [h.name, h]));
+  const [editing, setEditing] = useState<string | null>(null);
 
   return (
     <>
       <h1>Engine connections</h1>
-      <CreateForm />
+      {canWrite ? <CreateForm /> : null}
       <h2>Registered connections</h2>
       <QueryState query={connections}>
-        {(list) =>
-          list.length === 0 ? (
+        {({ items }) =>
+          items.length === 0 ? (
             <p className="muted">No connections registered yet.</p>
           ) : (
             <table>
@@ -189,7 +276,7 @@ export function Connections() {
                 </tr>
               </thead>
               <tbody>
-                {list.map((c) => {
+                {items.map((c) => {
                   const h = healthByName.get(c.name);
                   return (
                     <tr key={c.name}>
@@ -198,7 +285,16 @@ export function Connections() {
                         <code>{c.kind}</code>
                       </td>
                       <td>
-                        <code>{c.endpoint}</code>
+                        {editing === c.name ? (
+                          <EditForm
+                            connection={c}
+                            onDone={() => {
+                              setEditing(null);
+                            }}
+                          />
+                        ) : (
+                          <code>{c.endpoint}</code>
+                        )}
                       </td>
                       <td>
                         {h ? (
@@ -206,6 +302,8 @@ export function Connections() {
                             <HealthBadge state={h.health.state} />{' '}
                             <span className="muted small">{h.health.detail}</span>
                           </>
+                        ) : !canProbe ? (
+                          <span className="muted">requires operator</span>
                         ) : health.isError ? (
                           <span className="muted">unavailable</span>
                         ) : (
@@ -213,8 +311,20 @@ export function Connections() {
                         )}
                       </td>
                       <td>{h ? <MaturityBadge maturity={h.maturity} /> : '—'}</td>
-                      <td>
-                        <DeleteButton name={c.name} />
+                      <td className="actions">
+                        {canWrite && editing !== c.name ? (
+                          <button
+                            type="button"
+                            aria-label={`Edit ${c.name}`}
+                            onClick={() => {
+                              setEditing(c.name);
+                            }}
+                          >
+                            Edit
+                          </button>
+                        ) : null}
+                        {can('jobs:submit') ? <CheckJobButton name={c.name} /> : null}
+                        {canWrite ? <DeleteAction name={c.name} /> : null}
                       </td>
                     </tr>
                   );
