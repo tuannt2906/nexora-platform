@@ -11,8 +11,8 @@ target data platform and [PROJECT_STATUS](../status/PROJECT_STATUS.md) for what 
 flowchart LR
   user([Operator / engineer]) --> web[Web UI<br/>React SPA via nginx]
   sdk([Python SDK / scripts]) --> api
-  web -- "/api (bearer token)" --> api[Control Plane API<br/>FastAPI]
-  api --> pg[(PostgreSQL<br/>connections, audit)]
+  web -- "/api (session token)" --> api[Control Plane API<br/>FastAPI + job worker]
+  api --> pg[(PostgreSQL<br/>users, tokens, connections,<br/>catalog, jobs, audit)]
   api -. "adapters (probe today)" .-> engines[[Kafka · Kafka Connect · Flink · Spark<br/>Iceberg REST · S3 · Trino · Airflow<br/>OpenLineage · Prometheus]]
   prom[Prometheus] -- scrapes /metrics --> api
 ```
@@ -51,14 +51,24 @@ Per-engine contracts: [`contracts/adapters/`](../../contracts/adapters).
 
 ## Control Plane API (v1)
 
-| Endpoint | Auth | Purpose |
-|---|---|---|
-| `GET /healthz`, `GET /readyz`, `GET /metrics` | none | liveness, readiness (DB), Prometheus metrics |
-| `GET /api/v1/platform` | bearer | version, environment, git SHA |
-| `GET /api/v1/modules`, `GET /api/v1/adapters` | bearer | module catalog and adapter maturity |
-| `GET/POST /api/v1/connections`, `GET/DELETE /api/v1/connections/{name}` | bearer | engine connection registry |
-| `GET /api/v1/connections/{name}/health`, `GET /api/v1/health/connections` | bearer | live probes |
-| `GET /api/v1/audit-events` | bearer | audit log of mutations |
+| Endpoint | Permission |
+|---|---|
+| `GET /healthz`, `GET /readyz`, `GET /metrics` | none (restrict `/metrics` at the network layer) |
+| `POST /api/v1/auth/login`, `POST /auth/logout`, `GET /auth/me`, `POST /auth/password` | login is open; the rest need any valid token |
+| `GET /api/v1/platform`, `/modules`, `/adapters` | `platform:read` |
+| `GET/POST /connections`, `GET/PATCH/DELETE /connections/{name}` | `connections:read` / `connections:write` |
+| `GET /connections/{name}/health`, `GET /health/connections` | `connections:probe` |
+| `GET/POST /catalog/assets`, `GET/PATCH/DELETE /catalog/assets/{name}` | `catalog:read` / `catalog:write` |
+| `GET /jobs`, `/jobs/types`, `/jobs/{id}`; `POST /jobs`, `/jobs/{id}/cancel`, `/jobs/{id}/retry` | `jobs:read` / `jobs:submit` / `jobs:cancel` |
+| `GET /audit-events` (filters `actor`, `action`) | `audit:read` |
+| `GET/POST /users`, `GET/PATCH /users/{username}` | `users:manage` |
+| `GET/POST /tokens`, `DELETE /tokens/{id}` | `tokens:manage` |
+
+Roles: **viewer** (read), **operator** (viewer + connections/catalog write, probes, submit/cancel jobs),
+**auditor** (viewer + audit log), **admin** (everything). Authorization is decided by an RBAC policy decision
+point behind the governance module's port, default deny ([ADR-0006](../adr/0006-authentication-and-authorization.md)).
+List endpoints are paginated (`limit`, `offset`) and return the total in `X-Total-Count`. Jobs run on an
+embedded worker backed by a PostgreSQL queue ([ADR-0011](../adr/0011-job-queue-in-postgresql.md)).
 
 Errors use one envelope `{"error": {"code", "message", "details"}}`. The machine-readable contract is
 [`contracts/openapi/control-plane.v1.json`](../../contracts/openapi/control-plane.v1.json); CI fails if the

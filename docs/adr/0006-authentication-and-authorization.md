@@ -1,25 +1,41 @@
-# 0006. Authentication and authorization roadmap
+# 0006. Authentication and authorization
 
-Status: Proposed
-Date: 2026-11-26
+Status: Accepted
+Date: 2026-12-05 (supersedes the 2026-11-26 proposal that used one shared token)
 
 ## Context
 
-The first milestone needs the API protected, but there is no identity provider yet and no user model.
+The first milestone protected the API with one shared bearer token and no notion of a user. That cannot
+express "who did this", cannot revoke one party without rotating everyone, and has no least privilege.
 
 ## Decision
 
-- **Now (M0):** a single shared bearer token (`NEXORA_API_TOKEN`, minimum 24 characters, compared in
-  constant time) protects every `/api/v1/*` endpoint. `/healthz`, `/readyz` and `/metrics` are open
-  (metrics must be restricted at the network layer; see `deploy/kubernetes` NetworkPolicy). All mutations
-  are written to the audit log with a coarse actor (`api-token`).
-- **Planned (M1):** OIDC login for humans (authorization-code + PKCE in the SPA through the backend),
-  short-lived service tokens for machines, and role-based access control with the governance module acting
-  as the policy decision point (`PolicyDecisionPoint` port). The audit actor becomes the real subject.
-- The single-token mode will be removed, not kept as a backdoor, once OIDC is in place.
+**Identity (implemented, milestone M1):**
+
+- **Users** with scrypt-hashed passwords (per-password salt; minimum 12 characters). Login returns an
+  opaque **session token** (default 8 h). A login for an unknown user costs the same hashing work as for a
+  known one, failures are indistinguishable (`401 invalid credentials`), and consecutive failures lock the
+  account (defaults: 5 failures, 15 minutes). Lockouts, failures and successes are audited.
+- **Service tokens** for machines: created by an administrator with a role and an optional expiry, shown
+  **once**, revocable individually.
+- Only the **SHA-256 of a token is stored**; tokens carry 256 bits of randomness. Sessions end on logout,
+  expiry, deactivation of the user and password change (other sessions).
+- The **last active administrator cannot be demoted or deactivated**.
+- First start: `NEXORA_BOOTSTRAP_ADMIN_PASSWORD` (and/or `NEXORA_BOOTSTRAP_ADMIN_TOKEN`) create the first
+  administrator **only if none exists**; they are inert afterwards, so rotating or revoking through the API is
+  never silently undone. The service refuses to start with no administrator and no bootstrap credential.
+
+**Authorization (implemented):** four roles map to permissions (`viewer`, `operator`, `auditor`, `admin`; see
+`authz.py` and the matrix test). Routes declare the permission they need; the decision is made by an
+`RbacPolicyDecisionPoint` that implements the governance module's `PolicyDecisionPoint` port, **default deny**.
+Denials are audited (`access.denied`). Every mutation records the real subject (`user:<name>` or
+`token:<name>`) and the request id.
+
+**Not decided / future:** OIDC single sign-on for humans, per-resource (row-level) policies, rate limiting at
+the edge (the account lockout bounds online guessing per account, not per source address — put a rate limit on
+`/api/v1/auth/login` in the reverse proxy). OIDC needs its own ADR once an identity provider is chosen.
 
 ## Consequences
 
-M0 is suitable for a private network behind a TLS-terminating ingress, not for multi-tenant exposure. The
-token must be rotated through the external secret manager (see `docs/operations/secrets.md`). The
-decision stays `Proposed` until the OIDC provider is chosen.
+Credentials live in PostgreSQL, so database backups contain password hashes and token hashes: protect them
+like secrets (see `docs/operations/backup-restore.md`). The shared-token mode no longer exists.

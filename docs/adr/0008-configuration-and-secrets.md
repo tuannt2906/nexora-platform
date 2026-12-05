@@ -7,7 +7,8 @@ Date: 2026-11-26
 
 - Services are configured only through `NEXORA_*` environment variables (pydantic-settings). There are no
   config files with environment-specific values in the repository and no hardcoded hosts or paths.
-- Secrets (`NEXORA_DATABASE_URL`, `NEXORA_API_TOKEN`) have **no defaults**: a missing secret stops startup.
+- Secrets have **no defaults**: `NEXORA_DATABASE_URL` is required, and the first start needs
+  `NEXORA_BOOTSTRAP_ADMIN_PASSWORD` and/or `NEXORA_BOOTSTRAP_ADMIN_TOKEN` (ADR-0006); a missing secret stops startup.
   They are typed `SecretStr` and never logged or serialised.
 - The repository contains templates only (`deploy/compose/.env.example`, Helm values without secrets,
   an `ExternalSecret` manifest). Real values live in an external secret manager (External Secrets Operator
