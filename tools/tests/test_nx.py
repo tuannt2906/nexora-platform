@@ -94,3 +94,26 @@ def test_every_required_gate_is_a_runner_task_and_makefile_target() -> None:
     for target in required:
         assert f"\n{target}:" in makefile, f"Makefile lacks target {target}"
         assert f"@$(NX) {target}" in makefile
+
+
+def test_runner_reexecs_under_the_project_venv_only_when_needed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_root = tmp_path
+    scripts = fake_root / ".venv" / ("Scripts" if nx.IS_WINDOWS else "bin")
+    scripts.mkdir(parents=True)
+    interpreter = scripts / ("python.exe" if nx.IS_WINDOWS else "python")
+    interpreter.write_text("")
+    monkeypatch.setattr(nx, "ROOT", fake_root)
+    monkeypatch.delenv("NX_NO_REEXEC", raising=False)
+    monkeypatch.setattr(nx.sys, "argv", ["nx.py", "lint"])
+
+    assert nx.venv_python_to_reexec() == str(interpreter)  # running under another interpreter
+    monkeypatch.setenv("NX_NO_REEXEC", "1")
+    assert nx.venv_python_to_reexec() is None  # guard against loops
+    monkeypatch.delenv("NX_NO_REEXEC")
+    monkeypatch.setattr(nx.sys, "argv", ["nx.py", "setup"])
+    assert nx.venv_python_to_reexec() is None  # setup creates the venv: never re-exec into it
+    monkeypatch.setattr(nx.sys, "argv", ["nx.py", "lint"])
+    monkeypatch.setattr(nx, "venv_bin", lambda: fake_root / "nowhere")
+    assert nx.venv_python_to_reexec() is None  # no venv yet

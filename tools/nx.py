@@ -549,7 +549,36 @@ def summarize(results: Iterable[Result]) -> int:
     return 1 if failed else 0
 
 
+def venv_python_to_reexec() -> str | None:
+    """The project venv interpreter when we are NOT running under it (so `python tools/nx.py ...`
+    works without activating the venv); None when no re-exec is needed or wanted."""
+    if os.environ.get("NX_NO_REEXEC") or task_is_setup():
+        return None
+    candidate = venv_bin() / ("python.exe" if IS_WINDOWS else "python")
+    if not candidate.exists():
+        return None
+    try:
+        if Path(sys.executable).resolve() == candidate.resolve():
+            return None
+        if Path(sys.prefix).resolve() == (ROOT / ".venv").resolve():
+            return None
+    except OSError:
+        return None
+    return str(candidate)
+
+
+def task_is_setup() -> bool:
+    return len(sys.argv) > 1 and sys.argv[1] == "setup"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    if argv is None:
+        interpreter = venv_python_to_reexec()
+        if interpreter is not None:
+            env = {**os.environ, "NX_NO_REEXEC": "1"}
+            return subprocess.run(
+                [interpreter, str(Path(__file__).resolve()), *sys.argv[1:]], env=env, check=False
+            ).returncode
     parser = argparse.ArgumentParser(prog="nx", description="NEXORA task runner")
     parser.add_argument("task", choices=sorted(TASKS))
     args = parser.parse_args(argv)
