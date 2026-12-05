@@ -38,7 +38,7 @@ sudo nano /etc/nexora/nexora.env
 #   NEXORA_IMAGE_REGISTRY=ghcr.io/tuannt2906/nexora-platform
 #   NEXORA_IMAGE_TAG=<SHA đầy đủ ở bước 1>
 #   NEXORA_POSTGRES_PASSWORD=<openssl rand -hex 24>     (chỉ dùng ký tự A-Za-z0-9_-)
-#   NEXORA_API_TOKEN=<openssl rand -hex 32>
+#   NEXORA_BOOTSTRAP_ADMIN_PASSWORD=<openssl rand -hex 16>   (>= 12 ký tự; chỉ dùng ở lần khởi động đầu)
 
 # 3) chạy
 cd deploy/compose
@@ -47,10 +47,21 @@ docker compose --env-file /etc/nexora/nexora.env up -d --wait
 
 # 4) kiểm tra
 cd /opt/nexora && set -a && . /etc/nexora/nexora.env && set +a
-python3 tests/smoke/smoke.py --base-url http://127.0.0.1:${NEXORA_WEB_PORT:-8080} --token-env NEXORA_API_TOKEN
+python3 tests/smoke/smoke.py --base-url http://127.0.0.1:${NEXORA_WEB_PORT:-8080} \
+  --username admin --password-env NEXORA_BOOTSTRAP_ADMIN_PASSWORD
 ```
 
-Kết quả mong đợi: `4/4 smoke checks passed` (mục metrics báo SKIP vì `/metrics` không được public qua web). Mở `http://<server>:8080`, dán `NEXORA_API_TOKEN`.
+Kết quả mong đợi: `9/9 smoke checks passed` (gồm đăng nhập, chặn truy cập ẩn danh, chạy thử một job và logout; mục metrics báo SKIP vì `/metrics` không được public qua web).
+
+**Đăng nhập lần đầu:** mở `http://<server>:8080`, đăng nhập `admin` với `NEXORA_BOOTSTRAP_ADMIN_PASSWORD`, đổi mật khẩu
+ở mục *Account*, tạo user theo quyền tối thiểu (viewer/operator/auditor/admin) và service token cho tự động hóa.
+Biến bootstrap chỉ dùng khi database chưa có admin; sau đó không còn tác dụng. Mất mật khẩu admin: dùng CLI khẩn cấp
+`python -m nexora_control_plane.cli reset-password <user> --password-stdin` trong container `control-plane`
+(xem [secrets.md](operations/secrets.md)).
+
+**Sao lưu / nâng cấp:** `deploy/compose/scripts/backup.sh --keep 14`, `restore.sh --yes <file.dump>`,
+`upgrade.sh <image_tag>` (tự backup, tự rollback nếu bất kỳ bước nào lỗi). Xem
+[backup-restore.md](operations/backup-restore.md) và [upgrade-rollback.md](operations/upgrade-rollback.md).
 
 Lưu ý quan trọng:
 - Image trên GHCR mặc định ở chế độ **private**. Sau lần release đầu tiên: đặt 2 package (`control-plane`, `web`)

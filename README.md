@@ -7,9 +7,11 @@
 Control plane for an enterprise lakehouse data platform (ingestion, CDC, streaming, processing, Iceberg,
 query, orchestration, governance, quality, lineage, observability, AI extensions).
 
-> **Honest status:** this repository is the validated *foundation* (milestone M0). The control plane, module
-> contracts, engine health probes, SDK, UI, CI/CD and deployment assets are implemented and tested. **No data
-> engine is driven functionally yet** — adapters are health probes verified against mocked protocols.
+> **Honest status:** the **Control Plane** (milestones M0-M1) is implemented and tested: users and service
+> tokens, RBAC, connection registry, data asset catalog, job queue with worker, audit log, web console, SDK,
+> CI/CD and deployment assets (Compose, Kubernetes, Helm, backup/restore, upgrade/rollback). **No data engine
+> is driven functionally yet** — adapters are health probes verified against mocked protocols, so the
+> platform manages and observes engines but does not move data (roadmap M3+).
 > Details: [PROJECT_STATUS](docs/status/PROJECT_STATUS.md) · [TEST_EVIDENCE](docs/status/TEST_EVIDENCE.md) ·
 > [roadmap](docs/roadmap.md).
 

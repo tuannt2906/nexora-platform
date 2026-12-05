@@ -43,7 +43,7 @@ probes their health through adapters. See `docs/status/` for the honest per-engi
 |--|--|--|
 | Fits | one server, staging, small production | production with HA, rolling updates, policy |
 | Database | Postgres container + named volume (you own backups) | external/managed Postgres (secret `database-url`) |
-| Secrets | `.env` file, mode 0600, outside git | External Secrets Operator -> Secret |
+| Secrets | env file (`/etc/nexora/nexora.env`), mode 0600, outside git | External Secrets Operator -> Secret |
 | Migrations | `migrate` service, `service_completed_successfully` gate | Job (kustomize) or pre-upgrade hook (Helm) |
 | HA | no | replicas, PDB, HPA, anti-affinity via topology spread |
 | Network isolation | `backend` network is `internal: true`; only web publishes a port | default-deny NetworkPolicies |
@@ -57,18 +57,41 @@ Prerequisites: Docker Engine with the compose plugin, access to the registry, a 
 reverse proxy in front of port 8080 (Caddy, nginx, a cloud load balancer, ...).
 
 ```bash
-git clone <repo> && cd nexora-platform/deploy/compose
-cp .env.example .env && chmod 600 .env       # fill in every CHANGE_ME
+git clone <repo> /opt/nexora && cd /opt/nexora/deploy/compose
+sudo install -d -m 750 /etc/nexora
+sudo cp .env.example /etc/nexora/nexora.env && sudo chmod 600 /etc/nexora/nexora.env
+sudoedit /etc/nexora/nexora.env               # fill in every CHANGE_ME (kept OUTSIDE the repo)
 docker login ghcr.io                          # read-only registry token
-docker compose --env-file .env config -q      # fails loudly if a required variable is missing
-docker compose --env-file .env pull
-docker compose --env-file .env up -d
-NEXORA_API_TOKEN=... python ../../tests/smoke/smoke.py --base-url http://127.0.0.1:8080 \
-  --token-env NEXORA_API_TOKEN --wait-seconds 90
+export NEXORA_ENV_FILE=/etc/nexora/nexora.env
+docker compose --env-file "$NEXORA_ENV_FILE" config -q   # fails loudly if a variable is missing
+docker compose --env-file "$NEXORA_ENV_FILE" pull
+docker compose --env-file "$NEXORA_ENV_FILE" up -d --wait
+set -a; . "$NEXORA_ENV_FILE"; set +a
+python3 ../../tests/smoke/smoke.py --base-url "http://127.0.0.1:${NEXORA_WEB_PORT:-8080}" \
+  --username "${NEXORA_BOOTSTRAP_ADMIN_USERNAME:-admin}" \
+  --password-env NEXORA_BOOTSTRAP_ADMIN_PASSWORD --wait-seconds 90
 ```
 
 `NEXORA_IMAGE_TAG` must be the full git SHA of a release that CI published and scanned. The
 compose file refuses to start without it (`${NEXORA_IMAGE_TAG:?...}`).
+
+**First start and the administrator.** On the very first start the control plane creates the
+administrator from `NEXORA_BOOTSTRAP_ADMIN_USERNAME` / `NEXORA_BOOTSTRAP_ADMIN_PASSWORD` (and an
+optional service token from `NEXORA_BOOTSTRAP_ADMIN_TOKEN`). That happens **only while the
+database has no active administrator**; afterwards those values are inert. Log in once, change the
+password (`POST /api/v1/auth/password` or the UI), create real service tokens for automation, and
+revoke the bootstrap token: `secrets.md`. The API refuses to start if no administrator exists and
+no bootstrap credential is configured.
+
+**Job worker.** Jobs (`/api/v1/jobs`) are executed by a worker inside the control-plane process
+(`NEXORA_WORKER_ENABLED=true`, the default). Job claims are atomic in PostgreSQL, so several
+replicas never run the same job; a worker that dies mid-job is detected by its missing heartbeat
+(`NEXORA_JOB_STALE_SECONDS`) and the job is requeued or failed. The smoke test submits a job and
+waits for it to succeed, which proves the queue and the worker in your deployment.
+
+**Operations scripts** (compose): `deploy/compose/scripts/backup.sh`, `restore.sh`, `upgrade.sh`
+(see `backup-restore.md` and `upgrade-rollback.md`). All three read the same env file
+(`NEXORA_ENV_FILE`, default `/etc/nexora/nexora.env`).
 
 ## Kubernetes (kustomize): first deployment
 
@@ -88,7 +111,8 @@ helm upgrade --install nexora deploy/helm/nexora -n nexora --create-namespace \
 ```
 
 On the very first install the Secret `nexora-secrets` must already exist because the migration
-hook runs before other resources: apply the ExternalSecret first
+hook runs before other resources (it needs only the key `NEXORA_DATABASE_URL`; the API pods also
+need `NEXORA_BOOTSTRAP_ADMIN_PASSWORD` for the first start): apply the ExternalSecret first
 (`helm template ... -s templates/externalsecret.yaml | kubectl apply -f -`) and wait until
 `kubectl -n nexora get secret nexora-secrets` succeeds.
 
