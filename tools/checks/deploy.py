@@ -61,8 +61,19 @@ COMPOSE_DUMMY_ENV = {
     "NEXORA_IMAGE_REGISTRY": "ghcr.io/example/nexora-platform",
     "NEXORA_IMAGE_TAG": "0123456789abcdef",
     "NEXORA_POSTGRES_PASSWORD": "placeholder",
-    "NEXORA_API_TOKEN": "placeholder",
+    "NEXORA_BOOTSTRAP_ADMIN_PASSWORD": "placeholder-pass",
 }
+SCRIPTS_DIR = "deploy/compose/scripts"
+REQUIRED_SCRIPTS = ("lib.sh", "backup.sh", "restore.sh", "upgrade.sh")
+# Operations scripts run on production servers next to OTHER projects' containers and volumes:
+# they must never contain commands that can delete anything outside the nexora project.
+FORBIDDEN_SCRIPT_PATTERNS = (
+    (re.compile(r"\bsystem\s+prune\b"), "docker system prune"),
+    (re.compile(r"\b(?:volume|image|container|network)\s+prune\b"), "docker ... prune"),
+    (re.compile(r"\bdown\b[^\n]*(?:\s-v\b|--volumes)"), "compose down with volume removal"),
+    (re.compile(r"\brm\s+-[a-z]*r[a-z]*f?\s+/(?:\s|$)"), "rm -rf /"),
+    (re.compile(r"\[\["), "bash-only [[ ]] in a POSIX sh script"),
+)
 HELM_SET = ("--set", "image.registry=ghcr.io/example/nexora-platform", "--set", "image.tag=0123abc")
 TOOL_TIMEOUT_SECONDS = 180
 
@@ -347,6 +358,33 @@ def _compose_problems(root: Path) -> list[str]:
     return problems
 
 
+def _script_problems(root: Path) -> list[str]:
+    """Policy for the compose operations scripts (backup, restore, upgrade)."""
+    scripts = root / SCRIPTS_DIR
+    problems: list[str] = []
+    for name in REQUIRED_SCRIPTS:
+        if not (scripts / name).is_file():
+            problems.append(f"{SCRIPTS_DIR}/{name} is missing")
+    for path in sorted(scripts.glob("*.sh")):
+        rel = _rel(root, path)
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if not lines or lines[0] != "#!/bin/sh":
+            problems.append(f"{rel}: first line must be '#!/bin/sh' (POSIX sh)")
+        if b"\r" in path.read_bytes():  # read_text() would hide it (universal newlines)
+            problems.append(f"{rel}: CRLF line endings break scripts on Linux")
+        if path.name != "lib.sh" and "set -eu" not in text:
+            problems.append(f"{rel}: must run with 'set -eu'")
+        code = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+        for pattern, label in FORBIDDEN_SCRIPT_PATTERNS:
+            if pattern.search(code):
+                problems.append(f"{rel}: forbidden command ({label})")
+    restore = scripts / "restore.sh"
+    if restore.is_file() and "--yes" not in restore.read_text(encoding="utf-8"):
+        problems.append(f"{SCRIPTS_DIR}/restore.sh must require an explicit --yes")
+    return problems
+
+
 def _helm_problems(root: Path) -> list[str]:
     chart = root / "deploy" / "helm" / "nexora"
     problems: list[str] = []
@@ -433,6 +471,7 @@ def run(root: Path) -> list[str]:
     problems.extend(_k8s_problems(root))
     problems.extend(_compose_problems(root))
     problems.extend(_helm_problems(root))
+    problems.extend(_script_problems(root))
     return sorted(set(problems))
 
 
@@ -490,6 +529,30 @@ def _exec(
     if proc.returncode == 0:
         return (label, "pass", [])
     return (label, "fail", tail)
+
+
+def _find_tool(name: str) -> str | None:
+    """PATH first, then the directory of the running interpreter (a venv's console scripts)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for candidate in (name, f"{name}.exe"):
+        local = Path(sys.executable).parent / candidate
+        if local.is_file():
+            return str(local)
+    return None
+
+
+def _shellcheck_step(root: Path) -> Step:
+    label = "shellcheck deploy/compose/scripts"
+    shellcheck = _find_tool("shellcheck")
+    if shellcheck is None:
+        return _missing_tool(label, "shellcheck")
+    scripts_dir = root / SCRIPTS_DIR
+    scripts = sorted(p.name for p in scripts_dir.glob("*.sh"))
+    if not scripts:
+        return (label, "fail", [f"no scripts found in {SCRIPTS_DIR}"])
+    return _exec(label, [shellcheck, "-x", "-s", "sh", *scripts], cwd=scripts_dir)
 
 
 def optional_steps(root: Path) -> list[Step]:
@@ -578,6 +641,8 @@ def optional_steps(root: Path) -> list[Step]:
                 expect_failure_containing=("image.tag", "/image/tag"),
             )
         )
+
+    steps.append(_shellcheck_step(root))
 
     kubectl = shutil.which("kubectl")
     if kubectl is None:

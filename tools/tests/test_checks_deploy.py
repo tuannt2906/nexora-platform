@@ -137,7 +137,9 @@ def test_literal_credentials_in_url_are_rejected(tree: Path) -> None:
 
 def test_env_example_with_real_value_is_rejected(tree: Path) -> None:
     _edit(
-        tree / "deploy/compose/.env.example", "NEXORA_API_TOKEN=CHANGE_ME", "NEXORA_API_TOKEN=abc"
+        tree / "deploy/compose/.env.example",
+        "NEXORA_BOOTSTRAP_ADMIN_PASSWORD=CHANGE_ME",
+        "NEXORA_BOOTSTRAP_ADMIN_PASSWORD=abc",
     )
     _assert_problem(deploy.run(tree), "must be empty or start with CHANGE_ME")
 
@@ -272,9 +274,10 @@ def test_helm_helpers_must_reject_latest(tree: Path) -> None:
 
 def test_missing_tools_skip_locally(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(deploy.sys, "executable", str(tmp_path / "python"))  # no venv scripts
     monkeypatch.delenv("CI", raising=False)
     steps = deploy.optional_steps(REPO)
-    assert [s[1] for s in steps] == ["skip", "skip", "skip"]
+    assert [s[1] for s in steps] == ["skip", "skip", "skip", "skip"]
     assert all("not found on PATH" in s[2][0] for s in steps)
 
 
@@ -283,9 +286,11 @@ def test_missing_tools_fail_in_ci(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ci_value: str
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(deploy.sys, "executable", str(tmp_path / "python"))
     monkeypatch.setenv("CI", ci_value)
     steps = deploy.optional_steps(REPO)
-    assert [s[1] for s in steps] == ["fail", "fail", "fail"]
+    assert [s[1] for s in steps] == ["fail", "fail", "fail", "fail"]
+    assert any(label.startswith("shellcheck") for label, _, _ in steps)
 
 
 def test_exec_reports_pass_fail_and_expected_failure() -> None:
@@ -335,3 +340,4 @@ def test_optional_steps_use_available_tools(monkeypatch: pytest.MonkeyPatch) -> 
     assert any(c.startswith("helm lint") for c in calls)
     assert any("kustomize overlays/production" in c for c in calls)
     assert any(c.startswith("docker compose config") for c in calls)
+    assert any(c.startswith("shellcheck") for c in calls)
