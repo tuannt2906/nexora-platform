@@ -4,10 +4,24 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Generic, TypeVar
 
-from sqlalchemy import JSON, DateTime, Engine, String, Uuid, create_engine, select
+import structlog
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Engine,
+    ForeignKey,
+    Integer,
+    String,
+    Uuid,
+    create_engine,
+    func,
+    select,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
@@ -35,6 +49,19 @@ class UtcDateTime(TypeDecorator[datetime]):
         return value
 
 
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Page(Generic[T]):
+    items: list[T]
+    total: int
+
+
+def now_utc() -> datetime:
+    return datetime.now(UTC)
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -53,6 +80,8 @@ class ConnectionRow(Base):
     secret_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
     options: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    updated_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     def to_spec(self) -> ConnectionSpec:
         return ConnectionSpec(
@@ -75,6 +104,82 @@ class AuditEventRow(Base):
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     target: Mapped[str] = mapped_column(String(128), nullable=False)
     detail: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class UserRow(Base):
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    last_login_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    password_changed_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+
+
+class AccessTokenRow(Base):
+    """Session and service tokens. Only the SHA-256 of a token is stored, never the token."""
+
+    __tablename__ = "access_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # session | service
+    name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    role: Mapped[str | None] = mapped_column(String(16), nullable=True)  # service tokens only
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    expires_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+
+
+class CatalogAssetRow(Base):
+    __tablename__ = "catalog_assets"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    connection_name: Mapped[str | None] = mapped_column(String(63), nullable=True, index=True)
+    description: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=_now)
+
+
+class JobRow(Base):
+    __tablename__ = "jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    requested_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, nullable=False, default=_now, index=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    timeout_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    worker_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(UtcDateTime, nullable=True)
+    retry_of: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
 
 
 def create_db_engine(url: str) -> Engine:
@@ -89,20 +194,66 @@ def create_db_engine(url: str) -> Engine:
 
 
 class Repository:
-    """All database access of the control plane. Each method is one transaction."""
+    """Connections and audit log. Each method is one transaction.
+
+    Other aggregates (identity, catalog, jobs) have their own repository modules and share the
+    session factory exposed as :attr:`sessions`.
+    """
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
-        self._sessions = sessionmaker(engine, expire_on_commit=False)
+        self.sessions = sessionmaker(engine, expire_on_commit=False)
 
     def ping(self) -> None:
-        with self._sessions() as session:
+        with self.sessions() as session:
             session.execute(select(1))
 
-    def _audit(
-        self, session: Session, actor: str, action: str, target: str, detail: Mapping[str, Any]
+    # ------------------------------------------------------------------ audit
+
+    @staticmethod
+    def audit_in(
+        session: Session, actor: str, action: str, target: str, detail: Mapping[str, Any]
     ) -> None:
-        session.add(AuditEventRow(actor=actor, action=action, target=target, detail=dict(detail)))
+        """Add an audit row to an existing transaction (same commit as the change it records)."""
+        request_id = structlog.contextvars.get_contextvars().get("request_id")
+        session.add(
+            AuditEventRow(
+                actor=actor,
+                action=action,
+                target=target,
+                detail=dict(detail),
+                request_id=str(request_id) if request_id else None,
+            )
+        )
+
+    def audit(self, actor: str, action: str, target: str, detail: Mapping[str, Any]) -> None:
+        """Record an event that has no other state change (login, denial, ...)."""
+        with self.sessions() as session, session.begin():
+            self.audit_in(session, actor, action, target, detail)
+
+    def list_audit_events(
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        actor: str | None = None,
+        action: str | None = None,
+    ) -> Page[AuditEventRow]:
+        stmt = select(AuditEventRow)
+        if actor:
+            stmt = stmt.where(AuditEventRow.actor == actor)
+        if action:
+            stmt = stmt.where(AuditEventRow.action == action)
+        with self.sessions() as session:
+            total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+            rows = session.scalars(
+                stmt.order_by(AuditEventRow.occurred_at.desc(), AuditEventRow.id)
+                .limit(limit)
+                .offset(offset)
+            )
+            return Page(list(rows), total)
+
+    # ------------------------------------------------------------ connections
 
     def create_connection(self, spec: ConnectionSpec, *, actor: str) -> ConnectionRow:
         row = ConnectionRow(
@@ -111,12 +262,13 @@ class Repository:
             endpoint=spec.endpoint,
             secret_ref=spec.secret_ref,
             options=dict(spec.options),
+            created_by=actor,
         )
         try:
-            with self._sessions() as session, session.begin():
+            with self.sessions() as session, session.begin():
                 session.add(row)
                 session.flush()
-                self._audit(
+                self.audit_in(
                     session,
                     actor,
                     "connection.created",
@@ -127,26 +279,69 @@ class Repository:
             raise ConflictError(f"connection '{spec.name}' already exists") from None
         return row
 
-    def list_connections(self) -> list[ConnectionRow]:
-        with self._sessions() as session:
-            return list(session.scalars(select(ConnectionRow).order_by(ConnectionRow.name)))
+    def update_connection(
+        self,
+        name: str,
+        *,
+        actor: str,
+        endpoint: str | None = None,
+        secret_ref: str | None = None,
+        clear_secret_ref: bool = False,
+        options: Mapping[str, str] | None = None,
+    ) -> ConnectionRow:
+        with self.sessions() as session, session.begin():
+            row = session.scalars(select(ConnectionRow).where(ConnectionRow.name == name)).first()
+            if row is None:
+                raise NotFoundError(f"connection '{name}' not found")
+            changed: list[str] = []
+            if endpoint is not None and endpoint != row.endpoint:
+                row.endpoint = endpoint
+                changed.append("endpoint")
+            if clear_secret_ref and row.secret_ref is not None:
+                row.secret_ref = None
+                changed.append("secret_ref")
+            elif secret_ref is not None and secret_ref != row.secret_ref:
+                row.secret_ref = secret_ref
+                changed.append("secret_ref")
+            if options is not None and dict(options) != dict(row.options):
+                row.options = dict(options)
+                changed.append("options")
+            if changed:
+                row.updated_at = now_utc()
+                # field NAMES only: never log endpoints/secret references of the previous value
+                self.audit_in(session, actor, "connection.updated", name, {"fields": changed})
+            session.flush()
+            return row
+
+    def list_connections(self, *, limit: int = 200, offset: int = 0) -> Page[ConnectionRow]:
+        with self.sessions() as session:
+            total = session.scalar(select(func.count()).select_from(ConnectionRow)) or 0
+            rows = session.scalars(
+                select(ConnectionRow).order_by(ConnectionRow.name).limit(limit).offset(offset)
+            )
+            return Page(list(rows), total)
 
     def get_connection(self, name: str) -> ConnectionRow:
-        with self._sessions() as session:
+        with self.sessions() as session:
             row = session.scalars(select(ConnectionRow).where(ConnectionRow.name == name)).first()
         if row is None:
             raise NotFoundError(f"connection '{name}' not found")
         return row
 
     def delete_connection(self, name: str, *, actor: str) -> None:
-        with self._sessions() as session, session.begin():
+        with self.sessions() as session, session.begin():
             row = session.scalars(select(ConnectionRow).where(ConnectionRow.name == name)).first()
             if row is None:
                 raise NotFoundError(f"connection '{name}' not found")
+            referenced = session.scalar(
+                select(func.count())
+                .select_from(CatalogAssetRow)
+                .where(CatalogAssetRow.connection_name == name)
+            )
+            if referenced:
+                raise ConflictError(
+                    f"connection '{name}' is referenced by {referenced} catalog asset(s)",
+                    details={"assets": referenced},
+                )
             session.delete(row)
-            self._audit(session, actor, "connection.deleted", name, {"kind": row.kind})
-
-    def list_audit_events(self, limit: int = 100) -> list[AuditEventRow]:
-        with self._sessions() as session:
-            stmt = select(AuditEventRow).order_by(AuditEventRow.occurred_at.desc()).limit(limit)
-            return list(session.scalars(stmt))
+            self.audit_in(session, actor, "connection.deleted", name, {"kind": row.kind})
