@@ -19,6 +19,7 @@ from sqlalchemy import (
     String,
     Uuid,
     create_engine,
+    event,
     func,
     select,
 )
@@ -183,14 +184,31 @@ class JobRow(Base):
 
 
 def create_db_engine(url: str) -> Engine:
-    """Create an engine. In-memory SQLite (tests only) gets a shared single connection."""
+    """Create an engine.
+
+    PostgreSQL gets a real pool. SQLite (development and tests only) is configured so several
+    threads can use it safely: file databases use WAL, a busy timeout and ``BEGIN IMMEDIATE`` so
+    writers queue instead of failing; ``:memory:`` shares ONE connection and must only be used from
+    a single thread.
+    """
     parsed = make_url(url)
-    if parsed.get_backend_name() == "sqlite":
-        kwargs: dict[str, Any] = {"connect_args": {"check_same_thread": False}}
-        if parsed.database in (None, "", ":memory:"):
-            kwargs["poolclass"] = StaticPool
-        return create_engine(url, **kwargs)
-    return create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=5)
+    if parsed.get_backend_name() != "sqlite":
+        return create_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=5)
+    if parsed.database in (None, "", ":memory:"):
+        return create_engine(url, connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 30})
+
+    @event.listens_for(engine, "connect")
+    def _configure(dbapi_connection: Any, _record: Any) -> None:
+        dbapi_connection.isolation_level = None  # we emit BEGIN ourselves (below)
+        dbapi_connection.execute("PRAGMA journal_mode=WAL")
+        dbapi_connection.execute("PRAGMA busy_timeout=30000")
+
+    @event.listens_for(engine, "begin")
+    def _begin(connection: Any) -> None:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return engine
 
 
 class Repository:
