@@ -5,12 +5,17 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from nexora_control_plane import __version__
+from nexora_control_plane.authz import Permission
 from nexora_control_plane.container import Container
 from nexora_control_plane.schemas import AdapterInfo, PlatformInfo
-from nexora_control_plane.security import get_container, require_token
+from nexora_control_plane.security import get_container, require
 from nexora_core.modules import ModuleSpec
 
-router = APIRouter(prefix="/api/v1", tags=["catalog"], dependencies=[Depends(require_token)])
+router = APIRouter(
+    prefix="/api/v1",
+    tags=["platform"],
+    dependencies=[Depends(require(Permission.PLATFORM_READ))],
+)
 
 
 @router.get("/platform", response_model=PlatformInfo)

@@ -14,8 +14,8 @@ from nexora_control_plane.settings import Settings
 def build_openapi() -> dict[str, object]:
     settings = Settings(
         database_url=SecretStr("sqlite+pysqlite:///:memory:"),
-        api_token=SecretStr("x" * 32),
         environment="test",
+        worker_enabled=False,
     )
     app = create_app(settings)
     schema = app.openapi()

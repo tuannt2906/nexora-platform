@@ -15,12 +15,19 @@ from prometheus_client import (
 )
 
 
-def install_metrics(app: FastAPI) -> None:
+def install_metrics(app: FastAPI) -> Callable[[str, str], None]:
+    """Install /metrics + request instrumentation; returns the job-finished recorder."""
     registry = CollectorRegistry()  # per-app registry: no cross-test global state
     requests_total = Counter(
         "nexora_http_requests_total",
         "HTTP requests",
         ("method", "route", "status"),
+        registry=registry,
+    )
+    jobs_finished = Counter(
+        "nexora_jobs_finished_total",
+        "Jobs that reached a terminal state in this process",
+        ("type", "status"),
         registry=registry,
     )
     latency = Histogram(
@@ -48,3 +55,5 @@ def install_metrics(app: FastAPI) -> None:
     @app.get("/metrics", include_in_schema=False)
     def _metrics() -> Response:
         return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
+
+    return lambda job_type, status: jobs_finished.labels(job_type, status).inc()
