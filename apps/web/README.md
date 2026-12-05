@@ -37,22 +37,39 @@ CI runs `gen:api:check`, so an API change without regenerated types fails the pu
 
 ```
 src/
-  api/        client.ts (typed fetch wrapper + ApiError), context.tsx (session/token + react-query),
-              hooks.ts, token.ts (sessionStorage only), types.ts, schema.d.ts (generated)
-  components/ Layout, TokenScreen, Badges, QueryState
-  pages/      Overview, Modules, Adapters, Connections, Audit (+ validation.ts)
-  test/       setup + fetch-mock helpers
+  api/        client.ts (typed fetch wrapper, ApiError, X-Total-Count pagination), context.tsx
+              (session: password/token login, logout, 401 handling), auth.tsx (AuthProvider,
+              can(permission), RequirePermission/Forbidden), hooks.ts (queries, mutations, job
+              polling), poll.ts, token.ts (sessionStorage only), types.ts, schema.d.ts (generated)
+  components/ Layout (role-aware navigation), LoginScreen, Badges, QueryState, Pager,
+              ConfirmButton, errors.ts (API error envelope -> readable text)
+  pages/      Overview, Modules, Adapters, Connections, Catalog, Jobs, JobDetail, Audit, Users,
+              Tokens, Account (+ validation.ts)
+  test/       setup, helpers, fakeApi.ts (stateful in-memory API incl. RBAC, used by every test)
 ```
 
 ## Behaviour notes
 
-- The bearer token is kept in `sessionStorage` only (cleared with the tab), is verified against
-  `GET /api/v1/platform` at sign-in, is never logged, and any `401` clears it and returns to the
-  token screen.
+- **Authentication.** Users sign in with username and password (`POST /api/v1/auth/login`); the
+  returned _session token_ is kept in `sessionStorage` only (cleared with the tab), is never logged
+  and never written to `localStorage`. The login screen also accepts an API (service) token, which is
+  validated through `GET /api/v1/auth/me`. Any `401` clears the token and returns to the login
+  screen. Sign out revokes the session on the server (best effort) and forgets it locally.
+- **RBAC in the UI.** `GET /auth/me` provides the role and permission list; navigation hides what the
+  role cannot use and a direct URL to a forbidden page shows a "Not allowed" state naming the missing
+  permission. This is a convenience only - the server enforces every permission (403).
+- **Pages.** Connections (create, edit via PATCH, delete with confirm, health, "Check job"), Catalog
+  (search, kind/tag filters, pagination, create/edit/delete), Jobs (filters, submit, detail, cancel,
+  retry; refreshes every 2 s only while a job is queued or running), Audit (actor/action filters,
+  pagination), Users and API tokens (administrators), Account (change password).
+- **One-time tokens.** A newly created service token is held in memory in a dismissible box with a
+  copy button and a warning; it is not stored and cannot be shown again.
 - **Maturity labels are honest.** `probe` adapters only answer a health check against a mocked
   protocol; they are _not_ verified against a live engine. The Adapters page says so explicitly.
 - The connection form's `secret_ref` is a _reference_ into the external secret manager, never a
   secret; the form validation mirrors the API (name regex, http(s)/host:port endpoint).
+- Errors are shown as readable text built from the API error envelope (403 names the missing
+  permission, 422 lists the offending fields); no stack traces or raw JSON.
 - Styling is plain CSS with variables (light/dark via `prefers-color-scheme`), no UI kit, no
   fonts/CDN, so the strict CSP served by nginx (no `unsafe-inline`) is satisfied.
 
