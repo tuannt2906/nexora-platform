@@ -7,7 +7,12 @@ name: Deploy
 # Required GitHub configuration (Settings > Environments > <environment>):
 #   - required reviewers (the approval gate)
 #   - secrets:   DEPLOY_SSH_KEY (private key), DEPLOY_KNOWN_HOSTS (pinned `ssh-keyscan` output)
-#   - variables: DEPLOY_HOST, DEPLOY_USER, DEPLOY_PATH (git checkout of this repo on the server)
+#   - variables: DEPLOY_HOST, DEPLOY_USER, DEPLOY_PATH (git checkout of this repo on the server),
+#                DEPLOY_BACKUP_DIR (optional, default /var/backups/nexora)
+# On the server the deploy user needs: docker access, write access to /etc/nexora (upgrade.sh swaps
+# the env file atomically and keeps a .bak copy) and to the backup directory. The application's own
+# credentials are NOT in GitHub: upgrade.sh smoke-tests with the env file on the server
+# (NEXORA_SMOKE_TOKEN if set there, otherwise the bootstrap administrator login).
 # NOTE: this workflow has not been executed yet (no repository or server existed when it was written).
 on:
   workflow_dispatch:
@@ -64,13 +69,14 @@ jobs:
     name: Deploy to ${{ inputs.environment }}
     needs: verify
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment: ${{ inputs.environment }}
     env:
       IMAGE_TAG: ${{ inputs.image_tag }}
       DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
       DEPLOY_USER: ${{ vars.DEPLOY_USER }}
       DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+      DEPLOY_BACKUP_DIR: ${{ vars.DEPLOY_BACKUP_DIR }}
     steps:
       - name: Prepare SSH (pinned host key, no trust-on-first-use)
         env:
@@ -81,27 +87,37 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-      - name: Pull the released commit and start the stack
+      - name: Upgrade on the server (backup, migrate, up, smoke test, automatic rollback)
         run: |
           ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST" \
-            "IMAGE_TAG='$IMAGE_TAG' DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'REMOTE'
+            "IMAGE_TAG='$IMAGE_TAG' DEPLOY_PATH='$DEPLOY_PATH' BACKUP_DIR='$DEPLOY_BACKUP_DIR' bash -s" <<'REMOTE'
           set -euo pipefail
           cd "$DEPLOY_PATH"
+          previous_commit=$(git rev-parse HEAD)
           git fetch --tags --prune origin
           git checkout --detach "$IMAGE_TAG"
-          cd deploy/compose
-          set -a; . /etc/nexora/nexora.env; set +a
-          export NEXORA_IMAGE_TAG="$IMAGE_TAG"
-          docker compose pull
-          docker compose up -d --remove-orphans --wait
+          export NEXORA_ENV_FILE=/etc/nexora/nexora.env
+          export NEXORA_BACKUP_DIR="${BACKUP_DIR:-/var/backups/nexora}"
+          if ! sh deploy/compose/scripts/upgrade.sh "$IMAGE_TAG"; then
+            # upgrade.sh already restored the previous image tag; keep the checkout consistent with it
+            git checkout --detach "$previous_commit"
+            echo "upgrade to $IMAGE_TAG failed; the previous release is running again" >&2
+            exit 1
+          fi
           REMOTE
-      - name: Smoke test (runs on the server, uses the server-side token)
+      - name: Final smoke test (runs on the server with the server-side credentials)
         run: |
           ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes "$DEPLOY_USER@$DEPLOY_HOST" \
             "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'REMOTE'
           set -euo pipefail
           cd "$DEPLOY_PATH"
           set -a; . /etc/nexora/nexora.env; set +a
-          python3 tests/smoke/smoke.py --base-url "http://127.0.0.1:${NEXORA_WEB_PORT:-8080}" \
-            --token-env NEXORA_API_TOKEN
+          base="http://127.0.0.1:${NEXORA_WEB_PORT:-8080}"
+          if [ -n "${NEXORA_SMOKE_TOKEN:-}" ]; then
+            python3 tests/smoke/smoke.py --base-url "$base" --token-env NEXORA_SMOKE_TOKEN
+          else
+            python3 tests/smoke/smoke.py --base-url "$base" \
+              --username "${NEXORA_BOOTSTRAP_ADMIN_USERNAME:-admin}" \
+              --password-env NEXORA_BOOTSTRAP_ADMIN_PASSWORD
+          fi
           REMOTE

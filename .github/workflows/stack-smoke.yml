@@ -1,8 +1,13 @@
 name: Stack smoke test
 
 # Builds both images from the checked-out commit, starts the whole compose stack (PostgreSQL,
-# migration, control plane, web) with throwaway secrets and runs the same smoke test used after a
-# real deployment. This is what proves the containers work together, not merely that they start.
+# migration, control plane, web) with throwaway secrets and proves, on a real Docker daemon:
+#   1. the stack works end to end (login, job round trip through the embedded worker),
+#   2. BACKUP/RESTORE: data survives destroying the database volume and restoring a dump,
+#   3. UPGRADE/ROLLBACK: upgrade.sh upgrades to a second image tag, and rolls back automatically
+#      (to a healthy stack) when the target tag cannot be started.
+# Everything it creates belongs to the compose project "nexora" and the localhost/nexora-ci/*
+# images; cleanup removes exactly those, never other Docker resources (no prune).
 on:
   pull_request:
   push:
@@ -18,48 +23,174 @@ concurrency:
 
 jobs:
   compose:
-    name: Compose stack end-to-end
+    name: Compose stack end-to-end, backup/restore drill, upgrade/rollback drill
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: deploy/compose
+    timeout-minutes: 40
+    env:
+      # localhost/... guarantees that a missing tag fails fast locally instead of reaching a registry
+      NEXORA_CI_REGISTRY: localhost/nexora-ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Create throwaway environment file
+
+      - name: Prepare throwaway environment and helpers
         run: |
           umask 077
           {
-            echo "NEXORA_IMAGE_REGISTRY=nexora-ci"
-            echo "NEXORA_IMAGE_TAG=ci-${GITHUB_SHA::12}"
+            echo "NEXORA_IMAGE_REGISTRY=$NEXORA_CI_REGISTRY"
+            echo "NEXORA_IMAGE_TAG=ci-a"
             echo "NEXORA_ENVIRONMENT=production"
             echo "NEXORA_WEB_PORT=8080"
             echo "NEXORA_POSTGRES_PASSWORD=$(openssl rand -hex 24)"
-            echo "NEXORA_API_TOKEN=$(openssl rand -hex 32)"
+            echo "NEXORA_BOOTSTRAP_ADMIN_PASSWORD=$(openssl rand -hex 16)"
+            echo "NEXORA_BOOTSTRAP_ADMIN_TOKEN=$(openssl rand -hex 32)"
           } > "$RUNNER_TEMP/nexora.env"
-      - name: Build and start the stack
-        run: >-
-          docker compose -f docker-compose.yml -f docker-compose.dev.yml
-          --env-file "$RUNNER_TEMP/nexora.env" up -d --build --wait --wait-timeout 300
-      - name: Show container state
-        run: docker compose -f docker-compose.yml --env-file "$RUNNER_TEMP/nexora.env" ps -a
-      - name: Smoke test through the web tier (nginx proxy to the API)
-        working-directory: .
-        run: |
-          set -a
+          # Authorization header for curl lives in a file, not on a command line
+          (
+            set -a
+            . "$RUNNER_TEMP/nexora.env"
+            set +a
+            printf 'Authorization: Bearer %s\n' "$NEXORA_BOOTSTRAP_ADMIN_TOKEN" > "$RUNNER_TEMP/auth-header"
+          )
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/nexora-dc" <<'EOF'
+          #!/bin/sh
+          exec docker compose --env-file "$RUNNER_TEMP/nexora.env" \
+            -f "$GITHUB_WORKSPACE/deploy/compose/docker-compose.yml" \
+            -f "$GITHUB_WORKSPACE/deploy/compose/docker-compose.dev.yml" "$@"
+          EOF
+          cat > "$RUNNER_TEMP/bin/nexora-api" <<'EOF'
+          #!/bin/sh
+          set -eu
+          method=$1
+          path=$2
+          shift 2
+          exec curl -fsS -X "$method" -H @"$RUNNER_TEMP/auth-header" \
+            -H 'Content-Type: application/json' "$@" "http://127.0.0.1:8080$path"
+          EOF
+          cat > "$RUNNER_TEMP/bin/nexora-smoke" <<'EOF'
+          #!/bin/sh
+          set -eu
           . "$RUNNER_TEMP/nexora.env"
-          set +a
-          python3 tests/smoke/smoke.py --base-url "http://127.0.0.1:${NEXORA_WEB_PORT}" --token-env NEXORA_API_TOKEN
+          NEXORA_BOOTSTRAP_ADMIN_PASSWORD=$NEXORA_BOOTSTRAP_ADMIN_PASSWORD \
+          exec python3 "$GITHUB_WORKSPACE/tests/smoke/smoke.py" --base-url http://127.0.0.1:8080 \
+            --username admin --password-env NEXORA_BOOTSTRAP_ADMIN_PASSWORD "$@"
+          EOF
+          chmod 700 "$RUNNER_TEMP"/bin/*
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          # The operations scripts run against the PRODUCTION compose file only (no build section):
+          # a tag that does not exist locally must fail to start instead of being built silently.
+          # Only nexora-dc (build/up/ps/logs) adds the dev override.
+          {
+            echo "NEXORA_ENV_FILE=$RUNNER_TEMP/nexora.env"
+            echo "NEXORA_BACKUP_DIR=$RUNNER_TEMP/backups"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and start the stack (tag ci-a)
+        run: nexora-dc up -d --build --wait --wait-timeout 300
+
+      - name: Show container state
+        run: nexora-dc ps -a
+
+      - name: Smoke test through the web tier (login, job round trip, logout)
+        run: nexora-smoke --wait-seconds 60
+
       - name: Metrics are served by the API on the internal network (not through the web tier)
         run: >-
-          docker compose -f docker-compose.yml --env-file "$RUNNER_TEMP/nexora.env"
-          exec -T control-plane python -c
+          nexora-dc exec -T control-plane python -c
           "import urllib.request,sys; sys.exit(0 if b'# HELP' in urllib.request.urlopen('http://127.0.0.1:8000/metrics', timeout=3).read() else 1)"
+
+      - name: Backup and restore drill (destroy the database volume, restore, verify through the API)
+        run: |
+          set -eu
+          count_events() {
+            nexora-api GET '/api/v1/audit-events?limit=500' \
+              | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'
+          }
+
+          nexora-api POST /api/v1/connections \
+            -d '{"kind":"trino","name":"drill-trino","endpoint":"http://trino.drill.invalid:8080"}' > /dev/null
+          nexora-api POST /api/v1/catalog/assets \
+            -d '{"name":"drill.orders","kind":"table","connection":"drill-trino","tags":["drill"]}' > /dev/null
+          events_before=$(count_events)
+          echo "audit events before the backup: $events_before"
+
+          sh "$GITHUB_WORKSPACE/deploy/compose/scripts/backup.sh" --keep 5 | tail -n 1 > "$RUNNER_TEMP/last-dump"
+          dump=$(cat "$RUNNER_TEMP/last-dump")
+          test -s "$dump"
+          test -s "$dump.sha256"
+
+          echo "::group::destroy the database volume (project nexora only)"
+          nexora-dc down
+          docker volume ls --format '{{.Name}}' | grep -x 'nexora_postgres-data'
+          docker volume rm nexora_postgres-data
+          nexora-dc up -d --wait postgres
+          echo "::endgroup::"
+
+          sh "$GITHUB_WORKSPACE/deploy/compose/scripts/restore.sh" --yes "$dump"
+
+          nexora-api GET /api/v1/connections/drill-trino > /dev/null
+          nexora-api GET /api/v1/catalog/assets/drill.orders > /dev/null
+          nexora-api GET '/api/v1/audit-events?action=connection.created&limit=500' \
+            | python3 -c 'import json,sys; assert any(e["target"]=="drill-trino" for e in json.load(sys.stdin)), "audit event lost"'
+          events_after=$(count_events)
+          echo "audit events after the restore: $events_after"
+          test "$events_after" -ge "$events_before"
+          nexora-smoke --wait-seconds 60
+
+      - name: Restore refuses a tampered dump and never touches the running database
+        run: |
+          set -eu
+          dump=$(cat "$RUNNER_TEMP/last-dump")
+          cp "$dump" "$RUNNER_TEMP/tampered.dump"
+          cp "$dump.sha256" "$RUNNER_TEMP/tampered.dump.sha256"
+          printf 'garbage' >> "$RUNNER_TEMP/tampered.dump"
+          set +e
+          sh "$GITHUB_WORKSPACE/deploy/compose/scripts/restore.sh" --yes "$RUNNER_TEMP/tampered.dump"
+          code=$?
+          set -e
+          test "$code" -eq 65
+          nexora-api GET /api/v1/connections/drill-trino > /dev/null
+
+      - name: Upgrade drill - build the second image tag (ci-b) and upgrade with upgrade.sh
+        run: |
+          set -eu
+          NEXORA_IMAGE_TAG=ci-b nexora-dc build control-plane web
+          NEXORA_SKIP_PULL=1 sh "$GITHUB_WORKSPACE/deploy/compose/scripts/upgrade.sh" ci-b
+          grep -x 'NEXORA_IMAGE_TAG=ci-b' "$RUNNER_TEMP/nexora.env"
+          running=$(docker inspect --format '{{.Config.Image}}' "$(nexora-dc ps -q control-plane)")
+          echo "control-plane runs: $running"
+          test "$running" = "$NEXORA_CI_REGISTRY/control-plane:ci-b"
+          nexora-api GET /api/v1/connections/drill-trino > /dev/null  # data survived the upgrade
+
+      - name: Rollback drill - upgrade to a tag that cannot start; the stack must return to ci-b
+        run: |
+          set -eu
+          set +e
+          NEXORA_SKIP_PULL=1 sh "$GITHUB_WORKSPACE/deploy/compose/scripts/upgrade.sh" ci-broken
+          code=$?
+          set -e
+          echo "upgrade.sh exit code: $code"
+          test "$code" -eq 1   # failed AND rolled back (2 would mean the rollback itself failed)
+          grep -x 'NEXORA_IMAGE_TAG=ci-b' "$RUNNER_TEMP/nexora.env"
+          running=$(docker inspect --format '{{.Config.Image}}' "$(nexora-dc ps -q control-plane)")
+          test "$running" = "$NEXORA_CI_REGISTRY/control-plane:ci-b"
+          nexora-smoke --wait-seconds 60
+          nexora-api GET /api/v1/connections/drill-trino > /dev/null
+          ls "$RUNNER_TEMP"/nexora.env.bak-* > /dev/null  # the env file copies were kept
+
       - name: Logs on failure
         if: failure()
-        run: docker compose -f docker-compose.yml --env-file "$RUNNER_TEMP/nexora.env" logs --no-color --tail 200
-      - name: Tear down
+        run: nexora-dc logs --no-color --tail 200
+
+      - name: Clean up (only the nexora project and the nexora-ci images)
         if: always()
-        run: docker compose -f docker-compose.yml --env-file "$RUNNER_TEMP/nexora.env" down -v
+        run: |
+          nexora-dc down -v --remove-orphans || true
+          for image in control-plane web; do
+            for tag in ci-a ci-b; do
+              docker image rm -f "$NEXORA_CI_REGISTRY/$image:$tag" > /dev/null 2>&1 || true
+            done
+          done
+          rm -rf "$RUNNER_TEMP/backups" "$RUNNER_TEMP/auth-header" "$RUNNER_TEMP"/nexora.env*
