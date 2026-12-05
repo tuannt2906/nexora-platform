@@ -59,6 +59,7 @@ def test_role_matrix(
     else:
         assert response.status_code == 403, (role, path, response.text)
         assert response.json()["error"]["code"] == "forbidden"
+        assert response.json()["error"]["details"] == {"permission": permission.value}
 
 
 def test_every_permission_is_granted_to_admin_only_if_documented() -> None:

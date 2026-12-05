@@ -61,7 +61,10 @@ def require(permission: Permission) -> Callable[..., Awaitable[Principal]]:
                 request.url.path,
                 {"permission": permission.value, "method": request.method},
             )
-            raise ForbiddenError(f"permission '{permission.value}' is required")
+            raise ForbiddenError(
+                f"permission '{permission.value}' is required",
+                details={"permission": permission.value},
+            )
         return principal
 
     return dependency
