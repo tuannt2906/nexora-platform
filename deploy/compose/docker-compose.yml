@@ -46,7 +46,6 @@ services:
     environment:
       NEXORA_ENVIRONMENT: ${NEXORA_ENVIRONMENT:-production}
       NEXORA_DATABASE_URL: postgresql+psycopg://nexora:${NEXORA_POSTGRES_PASSWORD:?set NEXORA_POSTGRES_PASSWORD in .env}@postgres:5432/nexora
-      NEXORA_API_TOKEN: ${NEXORA_API_TOKEN:?set NEXORA_API_TOKEN in .env}
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,7 +60,18 @@ services:
       NEXORA_LOG_LEVEL: ${NEXORA_LOG_LEVEL:-INFO}
       NEXORA_LOG_JSON: "true"
       NEXORA_DATABASE_URL: postgresql+psycopg://nexora:${NEXORA_POSTGRES_PASSWORD:?set NEXORA_POSTGRES_PASSWORD in .env}@postgres:5432/nexora
-      NEXORA_API_TOKEN: ${NEXORA_API_TOKEN:?set NEXORA_API_TOKEN in .env}
+      # First-start administrator: only used while the database has no active administrator.
+      NEXORA_BOOTSTRAP_ADMIN_USERNAME: ${NEXORA_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      NEXORA_BOOTSTRAP_ADMIN_PASSWORD: ${NEXORA_BOOTSTRAP_ADMIN_PASSWORD:?set NEXORA_BOOTSTRAP_ADMIN_PASSWORD in .env (12+ characters)}
+      NEXORA_BOOTSTRAP_ADMIN_TOKEN: ${NEXORA_BOOTSTRAP_ADMIN_TOKEN:-}
+      NEXORA_SESSION_TTL_MINUTES: ${NEXORA_SESSION_TTL_MINUTES:-480}
+      NEXORA_LOGIN_MAX_FAILURES: ${NEXORA_LOGIN_MAX_FAILURES:-5}
+      NEXORA_LOGIN_LOCKOUT_MINUTES: ${NEXORA_LOGIN_LOCKOUT_MINUTES:-15}
+      # Job worker runs inside this process (safe with several replicas).
+      NEXORA_WORKER_ENABLED: ${NEXORA_WORKER_ENABLED:-true}
+      NEXORA_WORKER_POLL_SECONDS: ${NEXORA_WORKER_POLL_SECONDS:-2}
+      NEXORA_JOB_STALE_SECONDS: ${NEXORA_JOB_STALE_SECONDS:-120}
+      NEXORA_JOB_DEFAULT_TIMEOUT_SECONDS: ${NEXORA_JOB_DEFAULT_TIMEOUT_SECONDS:-60}
       NEXORA_CORS_ORIGINS: ${NEXORA_CORS_ORIGINS:-}
     depends_on:
       postgres:
