@@ -12,10 +12,20 @@ config:
   logLevel: INFO
   logJson: true
   corsOrigins: ""
+  bootstrapAdminUsername: admin
+  sessionTtlMinutes: 480
+  loginMaxFailures: 5
+  loginLockoutMinutes: 15
+  # The job worker runs inside the API pods; claims are atomic, so replicas never double-run a job.
+  workerEnabled: true
+  workerPollSeconds: 2
+  jobStaleSeconds: 120
+  jobDefaultTimeoutSeconds: 60
 
 secrets:
-  # Secret holding NEXORA_DATABASE_URL and NEXORA_API_TOKEN. It is created OUTSIDE this chart,
-  # either by External Secrets Operator (see externalSecret below) or by your secret tooling.
+  # Secret holding NEXORA_DATABASE_URL and, on the FIRST start, NEXORA_BOOTSTRAP_ADMIN_PASSWORD
+  # (and optionally NEXORA_BOOTSTRAP_ADMIN_TOKEN). It is created OUTSIDE this chart, either by
+  # External Secrets Operator (see externalSecret below) or by your secret tooling.
   secretName: nexora-secrets
   externalSecret:
     enabled: false
@@ -25,7 +35,10 @@ secrets:
       name: nexora-secret-store
     remoteKeys:
       databaseUrl: nexora/production/database-url
-      apiToken: nexora/production/api-token
+      # Consumed on the first start only; set to "" after rotating the password through the API.
+      bootstrapAdminPassword: nexora/production/bootstrap-admin-password
+      # Optional admin service token for automation; "" = not created.
+      bootstrapAdminToken: ""
 
 controlPlane:
   replicas: 2

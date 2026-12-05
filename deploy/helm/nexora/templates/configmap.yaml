@@ -9,3 +9,11 @@ data:
   NEXORA_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   NEXORA_LOG_JSON: {{ .Values.config.logJson | quote }}
   NEXORA_CORS_ORIGINS: {{ .Values.config.corsOrigins | quote }}
+  NEXORA_BOOTSTRAP_ADMIN_USERNAME: {{ .Values.config.bootstrapAdminUsername | quote }}
+  NEXORA_SESSION_TTL_MINUTES: {{ .Values.config.sessionTtlMinutes | quote }}
+  NEXORA_LOGIN_MAX_FAILURES: {{ .Values.config.loginMaxFailures | quote }}
+  NEXORA_LOGIN_LOCKOUT_MINUTES: {{ .Values.config.loginLockoutMinutes | quote }}
+  NEXORA_WORKER_ENABLED: {{ .Values.config.workerEnabled | quote }}
+  NEXORA_WORKER_POLL_SECONDS: {{ .Values.config.workerPollSeconds | quote }}
+  NEXORA_JOB_STALE_SECONDS: {{ .Values.config.jobStaleSeconds | quote }}
+  NEXORA_JOB_DEFAULT_TIMEOUT_SECONDS: {{ .Values.config.jobDefaultTimeoutSeconds | quote }}

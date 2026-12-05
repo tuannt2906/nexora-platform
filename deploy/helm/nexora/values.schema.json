@@ -21,7 +21,15 @@
         "environment": { "enum": ["development", "test", "staging", "production"] },
         "logLevel": { "enum": ["DEBUG", "INFO", "WARNING", "ERROR"] },
         "logJson": { "type": "boolean" },
-        "corsOrigins": { "type": "string" }
+        "corsOrigins": { "type": "string" },
+        "bootstrapAdminUsername": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{2,63}$" },
+        "sessionTtlMinutes": { "type": "integer", "minimum": 5, "maximum": 10080 },
+        "loginMaxFailures": { "type": "integer", "minimum": 3, "maximum": 50 },
+        "loginLockoutMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
+        "workerEnabled": { "type": "boolean" },
+        "workerPollSeconds": { "type": "number", "minimum": 0.1, "maximum": 60 },
+        "jobStaleSeconds": { "type": "integer", "minimum": 10, "maximum": 3600 },
+        "jobDefaultTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
       }
     },
     "secrets": {
@@ -49,7 +57,8 @@
               "additionalProperties": false,
               "properties": {
                 "databaseUrl": { "type": "string", "minLength": 1 },
-                "apiToken": { "type": "string", "minLength": 1 }
+                "bootstrapAdminPassword": { "type": "string" },
+                "bootstrapAdminToken": { "type": "string" }
               }
             }
           }

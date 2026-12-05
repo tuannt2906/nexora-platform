@@ -28,7 +28,7 @@ patches:
         value: nexora/staging/database-url
       - op: replace
         path: /spec/data/1/remoteRef/key
-        value: nexora/staging/api-token
+        value: nexora/staging/bootstrap-admin-password
   - target:
       kind: Ingress
       name: nexora

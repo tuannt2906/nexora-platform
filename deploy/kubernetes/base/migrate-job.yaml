@@ -31,11 +31,13 @@ spec:
         - name: migrate
           image: nexora-control-plane:0.0.0-overridden-by-overlay
           command: ["python", "-m", "nexora_control_plane.migrate"]
-          envFrom:
-            - configMapRef:
-                name: nexora-config
-            - secretRef:
-                name: nexora-secrets
+          # Least privilege: migrations need the database URL only, never the admin credentials.
+          env:
+            - name: NEXORA_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: nexora-secrets
+                  key: NEXORA_DATABASE_URL
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
