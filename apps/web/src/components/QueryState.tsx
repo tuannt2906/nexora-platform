@@ -1,13 +1,6 @@
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
-import { ApiError } from '../api/client';
-
-export function errorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    return error.code === 'network_error' ? error.message : `${error.message} (${error.code})`;
-  }
-  return error instanceof Error ? error.message : 'Unexpected error';
-}
+import { errorMessage } from './errors';
 
 /** Renders loading / error states uniformly; calls `children` once data is available. */
 export function QueryState<T>({

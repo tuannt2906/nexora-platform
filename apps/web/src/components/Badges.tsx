@@ -24,3 +24,7 @@ export function MaturityBadge({ maturity }: { maturity: string }) {
 export function HealthBadge({ state }: { state: HealthState }) {
   return <span className={`badge badge-health badge-${state}`}>{state}</span>;
 }
+
+export function StatusBadge({ status }: { status: string }) {
+  return <span className={`badge badge-status badge-job-${status}`}>{status}</span>;
+}
