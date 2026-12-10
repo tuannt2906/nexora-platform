@@ -22,7 +22,7 @@ COPY apps/web/ ./
 RUN npm run build
 
 # ---- stage 2: unprivileged nginx --------------------------------------------------------
-FROM alpine:3.24.4
+FROM alpine:3.25.0
 
 ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.title="nexora-web" \
